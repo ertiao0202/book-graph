@@ -37,7 +37,7 @@ force_utf8_streams(sys.stdout, sys.stderr)
 
 CONFIG_PATH = Path(os.environ.get("BOOK_GRAPH_CONFIG", str(Path.home() / ".config/book-graph/config.json")))
 CACHE_DIR = Path(os.environ.get("BOOK_GRAPH_CACHE", str(Path.home() / ".cache/book-graph")))
-VERSION = "1.11.1"  # 与 kimi.plugin.json 的 version 保持一致；也写进生成页面的页脚
+VERSION = "1.11.2"  # 与 kimi.plugin.json 的 version 保持一致；也写进生成页面的页脚
 
 PROVIDERS = {
     "deepseek": {
