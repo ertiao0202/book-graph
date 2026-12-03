@@ -1029,5 +1029,36 @@ class TestObservability(unittest.TestCase):
         self.assertIn("刘备", report["别名守卫拦截"])
 
 
+class TestPyCompat(unittest.TestCase):
+    """守住「Python 3.10 能导入」这条线。
+
+    血泪教训：`f"{re.sub(r'[\\\\...]')}"` 这种写法在 3.12 之前是 SyntaxError
+    （反斜杠不允许出现在 f-string 的表达式里，PEP 701 才放开），CI 的 3.12 因此一直
+    绿灯，而真实用户在 3.10/3.11 上连 import 都过不去。这里做一条静态扫描当护栏。
+    """
+
+    def test_no_backslash_inside_fstring_expression(self):
+        import re as _re
+        from pathlib import Path as _Path
+        src = _Path(bg.__file__).read_text(encoding="utf-8")
+        bad = []
+        for lineno, line in enumerate(src.splitlines(), 1):
+            for m in _re.finditer(r'f"[^"]*"', line):
+                for expr in _re.findall(r"\{([^{}]*)\}", m.group(0)):
+                    if "\\" in expr:
+                        bad.append(f"{lineno}: {m.group(0)[:60]}")
+        self.assertEqual(bad, [], "f-string 表达式里出现反斜杠，3.10/3.11 会语法错误")
+
+    def test_fstring_guard_detects_known_bad_pattern(self):
+        # 先确认这条护栏自己有效（否则它就是个摆设）
+        import re as _re
+        sample = 'out = f"{re.sub(r\'[\\\\s]+\', \'_\', t)}.html"'
+        hit = [
+            e for m in _re.finditer(r'f"[^"]*"', sample)
+            for e in _re.findall(r"\{([^{}]*)\}", m.group(0)) if "\\" in e
+        ]
+        self.assertTrue(hit)
+
+
 if __name__ == "__main__":
     unittest.main()

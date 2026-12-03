@@ -2197,7 +2197,8 @@ def cmd_export_top(args):
             die(f"书稿重切为 {len(chunks)} 块，与缓存的回目分块 {len(cr)} 不一致"
                 f"（原 run 可能用了不同 --chunk-chars，请同步指定）")
 
-    out_dir = args.out_dir or f"{re.sub(r'[\\/:*?\"<>|\\s]+', '_', title)}_名场面榜"
+    safe_title = re.sub(r'[\\/:*?\"<>|\\s]+', "_", title)
+    out_dir = args.out_dir or f"{safe_title}_名场面榜"
     made, items = export_top_scenes(graph, data, title, chunks, args.top, out_dir)
     print(f"✅ 名场面榜长图 {len(made)} 张 → {Path(out_dir).resolve()}")
     for i, it in enumerate(items, 1):
@@ -2432,7 +2433,8 @@ def build_from_data(data, max_nodes=None):
 def backup_cache(data_path, out_path, title):
     """把图谱数据缓存自动备份到输出目录，与 HTML 并排，便于长期保存/零 token 重出。"""
     try:
-        dest = Path(out_path).resolve().parent / f"{re.sub(r'[\\/:*?\"<>|\\s]+', '_', title)}_图谱数据.json"
+        safe_title = re.sub(r'[\\/:*?\"<>|\\s]+', "_", title)
+        dest = Path(out_path).resolve().parent / f"{safe_title}_图谱数据.json"
         if dest.resolve() == Path(data_path).resolve():
             return
         shutil.copyfile(data_path, dest)
@@ -2686,7 +2688,8 @@ def cmd_render(args):
     else:
         graph = {k: data[k] for k in ("nodes", "edges", "groups")}
     title = args.title or data.get("title") or "书籍"
-    out = args.out or f"{re.sub(r'[\\/:*?\"<>|\\s]+','_',title)}_人物关系图谱.html"
+    safe_title = re.sub(r'[\\/:*?\"<>|\\s]+', "_", title)
+    out = args.out or f"{safe_title}_人物关系图谱.html"
     render(graph, title, out, scenes=args.scenes, subtitle=getattr(args, "subtitle", ""))
     if data.get("version") == 2:
         backup_cache(args.data, out, title)
