@@ -1,7 +1,7 @@
 {
   "displayName": "Book Character Graph",
   "shortDescription": "Book character graph",
-  "longDescription": "Upload a txt, md or epub manuscript and use your own DeepSeek or Kimi API key to extract characters, merge aliases, group factions and build relationships, producing one interactive, mobile-friendly graph page. Search characters, tap for profiles, filter by faction and pinch to zoom; host it anywhere or share the file. Re-running the same book hits a local cache and costs zero tokens. You get a cost estimate before anything runs, and the API key stays on your machine only.",
+  "longDescription": "Upload a txt, md or epub manuscript and use your own DeepSeek or Kimi API key to extract characters, merge aliases, group factions and build relationships, producing one interactive, mobile-friendly graph page. Search characters, tap for profiles, filter by faction and pinch to zoom; host it anywhere or share the file. Every relationship is stamped with its chapter of first mention plus a sentence from the original text that names both characters — copied by the model and then verified verbatim against the source, so a sentence that does not exist in the book is dropped. Aliases are deduplicated conservatively: variant spellings are folded, ambiguous cases are left apart. Re-running the same book hits a local cache and costs zero tokens. You get a cost estimate before anything runs; the run asks for confirmation (type yes, or pass --yes in non-interactive environments — a cancelled run exits with code 2), and the API key stays on your machine only.",
   "developerName": "Zhang Wei",
   "tryPrompts": [
     "Turn this epub into a character relationship graph",

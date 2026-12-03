@@ -193,6 +193,11 @@
   .relItem .bar { width: 3px; border-radius: 2px; flex: none; }
   .relItem .who { font-size: 13px; font-weight: 600; }
   .relItem .what { font-size: 12px; color: var(--muted); margin-top: 2px; line-height: 1.5; }
+  .relItem .quote {
+    font-size: 11.5px; color: #8fa3bf; margin-top: 5px; padding-left: 8px;
+    border-left: 2px solid #2c3a4d; line-height: 1.6;
+  }
+  .relItem .quote b { font-weight: 600; color: #a9bcd6; }
 
   /* ---------- 悬停提示 ---------- */
   #tooltip {
@@ -276,6 +281,11 @@
   @media (max-width: 480px) {
     #header h1 { padding-right: 132px; white-space: normal; line-height: 1.4; }
     #count { font-size: 10px; }
+  }
+  #builtAt {
+    position: fixed; left: 12px; bottom: 8px; z-index: 5;
+    font-size: 10.5px; color: #6b7785; opacity: .75; pointer-events: none;
+    font-family: ui-monospace, Menlo, Consolas, monospace;
   }
 </style>
 </head>
@@ -382,9 +392,23 @@ const TIMELINE = /*__TIMELINE__*/;
   svg.attr("width", W).attr("height", H);
 
   const nodes = NODES.map(d => ({ ...d }));
-  const links = EDGES.map(d => ({ source: d.s, target: d.t, rel: d.rel, label: d.label, first: d.first }));
+  const links = EDGES.map(d => ({ source: d.s, target: d.t, rel: d.rel, label: d.label, first: d.first, quote: d.quote }));
+  // 画布层面按"人对"去重：同一对人多条关系（结义/君臣/仇怨…）只画一条线，
+  // 但面板里仍按 links 展开全部条目。否则 刘备—关羽 会在图上叠出 20 条平行线。
+  const pairMap = new Map();
+  links.forEach(l => {
+    const k = [l.source, l.target].sort().join("\u0001");
+    if (!pairMap.has(k)) pairMap.set(k, { source: l.source, target: l.target, rel: l.rel, label: l.label, first: l.first, n: 0 });
+    const p = pairMap.get(k);
+    p.n += 1;
+    if (l.first != null && (p.first == null || l.first < p.first)) p.first = l.first;  // 时间轴按最早一次出现
+  });
+  const drawLinks = [...pairMap.values()];
   const nodeById = Object.fromEntries(nodes.map(n => [n.id, n]));
-  document.getElementById("countTxt").textContent = `当前显示 ${nodes.length} 位人物 · ${links.length} 条关系`;
+  const escHtml = s => String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  document.getElementById("countTxt").textContent =
+    `当前显示 ${nodes.length} 位人物 · ${drawLinks.length} 对关系（${links.length} 条提及）`;
 
   // ---------- 力导向布局 ----------
   // ---------- 阵营分区布局 ----------
@@ -405,7 +429,7 @@ const TIMELINE = /*__TIMELINE__*/;
     });
   }
   const sim = d3.forceSimulation(nodes)
-    .force("link", d3.forceLink(links).id(d => d.id).distance(d => 90 + (d.rel === PRIMARY_REL ? -25 : 0)).strength(0.55))
+    .force("link", d3.forceLink(drawLinks).id(d => d.id).distance(d => 90 + (d.rel === PRIMARY_REL ? -25 : 0)).strength(0.55))
     .force("charge", d3.forceManyBody().strength(-420))
     .force("collide", d3.forceCollide().radius(d => d.size + 16));
   if (useClusters) {
@@ -419,7 +443,7 @@ const TIMELINE = /*__TIMELINE__*/;
 
   const zoomLayer = svg.append("g");
   const linkSel = zoomLayer.append("g").selectAll("line")
-    .data(links).join("line")
+    .data(drawLinks).join("line")
     .attr("class", "link")
     .attr("stroke", d => REL_STYLES[d.rel].color)
     .attr("stroke-width", d => d.rel === PRIMARY_REL ? 2.2 : 1.4)
@@ -511,8 +535,8 @@ const TIMELINE = /*__TIMELINE__*/;
       highlight(d, true);
       tooltip.style.display = "block";
       const debut = (d.first != null && TIMELINE && TIMELINE.ranges[d.first])
-        ? `<div class="tg">登场：${TIMELINE.ranges[d.first]}</div>` : "";
-      tooltip.innerHTML = `<div class="tt">${d.name}</div><div class="tg">${d.en} · ${groupName(d, curChunk)}</div>${debut}`;
+        ? `<div class="tg">登场：${escHtml(TIMELINE.ranges[d.first])}</div>` : "";
+      tooltip.innerHTML = `<div class="tt">${escHtml(d.name)}</div><div class="tg">${escHtml(d.en)} · ${escHtml(groupName(d, curChunk))}</div>${debut}`;
     })
     .on("mousemove", e => {
       tooltip.style.left = Math.min(e.clientX + 14, W - 300) + "px";
@@ -536,7 +560,7 @@ const TIMELINE = /*__TIMELINE__*/;
     const rels = (adj[d.id] || []).map(l => {
       const s = l.source.id || l.source, t = l.target.id || l.target;
       const other = nodeById[s === d.id ? t : s];
-      return { other, label: l.label, rel: l.rel, first: l.first };
+      return { other, label: l.label, rel: l.rel, first: l.first, quote: l.quote };
     });
     // 同一人物只显示一次：多种关系合并为一行，用分号连接
     const byOther = new Map();
@@ -551,7 +575,8 @@ const TIMELINE = /*__TIMELINE__*/;
         const w = (r.first != null && TIMELINE && TIMELINE.ranges[r.first])
           ? `（出处：${TIMELINE.ranges[r.first]}）` : "";
         return `${REL_STYLES[r.rel].label} · ${r.label}${w}`;
-      }).join("；")
+      }).join("；"),
+      quotes: g.items.map(r => (r.quote || "").trim()).filter(q => q)
     })).sort((a, b) => b.other.size - a.other.size);
 
     const box = document.getElementById("panelRels");
@@ -559,8 +584,10 @@ const TIMELINE = /*__TIMELINE__*/;
     merged.forEach(r => {
       const div = document.createElement("div");
       div.className = "relItem";
+      const q = r.quotes.length
+        ? `<div class="quote"><b>原文同现句</b>：「${escHtml(r.quotes[0])}」</div>` : "";
       div.innerHTML = `<div class="bar" style="background:${r.color}"></div>
-        <div><div class="who">${r.other.name}</div><div class="what">${r.text}</div></div>`;
+        <div><div class="who">${escHtml(r.other.name)}</div><div class="what">${escHtml(r.text)}</div>${q}</div>`;
       div.onclick = () => { openPanel(r.other); centerOn(r.other); };
       box.appendChild(div);
     });
@@ -597,7 +624,7 @@ const TIMELINE = /*__TIMELINE__*/;
       if (pa && pb) {
         results.innerHTML = "";
         const div = document.createElement("div");
-        div.innerHTML = `查询路径：${pa.name} → ${pb.name}`;
+        div.innerHTML = `查询路径：${escHtml(pa.name)} → ${escHtml(pb.name)}`;
         div.onclick = () => { results.style.display = "none"; runPath(pa, pb); };
         results.appendChild(div);
         results.style.display = "block";
@@ -613,7 +640,7 @@ const TIMELINE = /*__TIMELINE__*/;
     results.innerHTML = "";
     hits.slice(0, 8).forEach(n => {
       const div = document.createElement("div");
-      div.innerHTML = `${n.name}<span class="en">${n.en}</span>`;
+      div.innerHTML = `${escHtml(n.name)}<span class="en">${escHtml(n.en)}</span>`;
       div.onclick = () => {
         results.style.display = "none"; search.value = n.name;
         openPanel(n); centerOn(n); highlight(n, true);
@@ -719,7 +746,7 @@ const TIMELINE = /*__TIMELINE__*/;
         const nid = s === cur.id ? (l.target.id || l.target) : s;
         const st = document.createElement("span");
         st.className = "step";
-        st.innerHTML = `<svg width="26" height="6"><line x1="0" y1="3" x2="26" y2="3" stroke="${REL_STYLES[l.rel].color}" stroke-width="2" ${REL_STYLES[l.rel].dash ? `stroke-dasharray="${REL_STYLES[l.rel].dash}"` : ""}/></svg>${REL_STYLES[l.rel].label}`;
+        st.innerHTML = `<svg width="26" height="6"><line x1="0" y1="3" x2="26" y2="3" stroke="${REL_STYLES[l.rel].color}" stroke-width="2" ${REL_STYLES[l.rel].dash ? `stroke-dasharray="${REL_STYLES[l.rel].dash}"` : ""}/></svg>${escHtml(REL_STYLES[l.rel].label)}`;
         pathBar.appendChild(st);
         cur = nodeById[nid];
         who(cur);
@@ -829,7 +856,7 @@ const TIMELINE = /*__TIMELINE__*/;
     const item = document.createElement("div");
     item.className = "item";
     item.dataset.group = key;
-    item.innerHTML = `<span class="dot" style="background:${g.color}"></span>${g.name}`;
+    item.innerHTML = `<span class="dot" style="background:${g.color}"></span>${escHtml(g.name)}`;
     item.onclick = () => {
       focusGroup = (focusGroup === key) ? null : key;
       applyFilters();
@@ -854,7 +881,7 @@ const TIMELINE = /*__TIMELINE__*/;
     row.className = "row";
     row.dataset.rel = rel;
     row.innerHTML = `<svg width="30" height="6"><line x1="0" y1="3" x2="30" y2="3"
-      stroke="${r.color}" stroke-width="2" ${r.dash ? `stroke-dasharray="${r.dash}"` : ""}/></svg>${r.label}`;
+      stroke="${r.color}" stroke-width="2" ${r.dash ? `stroke-dasharray="${r.dash}"` : ""}/></svg>${escHtml(r.label)}`;
     row.onclick = () => {
       activeRel = (activeRel === rel) ? null : rel;
       applyFilters();
@@ -1026,5 +1053,6 @@ const TIMELINE = /*__TIMELINE__*/;
 })();
 </script>
 
+<div id="builtAt">__BUILT_AT__</div>
 
 </body></html>

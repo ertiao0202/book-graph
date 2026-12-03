@@ -9,23 +9,35 @@ book_graph.py — 书籍人物关系图谱生成流水线
   python3 scripts/book_graph.py render --data 缓存.json --title "书名" [--out 图谱.html]
 配置默认存 ~/.config/book-graph/config.json；抽取缓存存 ~/.cache/book-graph/（重复处理同一本书不花 token）。
 """
-import argparse, hashlib, json, os, re, shutil, sys, time, zipfile
+import argparse, hashlib, json, os, random, re, shutil, sys, time, zipfile
 import urllib.request, urllib.error
 from html.parser import HTMLParser
 from pathlib import Path
 
-# Windows 兼容兜底：stdout/stderr 被捕获（管道、CI、agent 宿主）时，中文 Windows 的
-# Python 会按 GBK 编码输出，¥ / ✅ 等非 GBK 字符直接抛 UnicodeEncodeError——
-# 最坏情况是钱已花完、HTML 已写出，却在最后一行打印时崩掉。统一改为 UTF-8 输出。
-for _stream in (sys.stdout, sys.stderr):
-    if hasattr(_stream, "reconfigure"):
+def force_utf8_streams(*streams):
+    """把输出流强制切成 UTF-8，返回改成功的个数（便于单测）。
+
+    Windows 兼容兜底：stdout/stderr 被捕获（管道、CI、agent 宿主）时，中文 Windows 的
+    Python 会按 GBK 编码输出，¥ / ✅ 等非 GBK 字符直接抛 UnicodeEncodeError——
+    最坏情况是钱已花完、HTML 已写出，却在最后一行打印时崩掉。
+    """
+    changed = 0
+    for s in streams:
+        if s is None or not hasattr(s, "reconfigure"):
+            continue
         try:
-            _stream.reconfigure(encoding="utf-8", errors="replace")
+            s.reconfigure(encoding="utf-8", errors="replace")
+            changed += 1
         except (OSError, ValueError):
             pass
+    return changed
+
+
+force_utf8_streams(sys.stdout, sys.stderr)
 
 CONFIG_PATH = Path(os.environ.get("BOOK_GRAPH_CONFIG", str(Path.home() / ".config/book-graph/config.json")))
 CACHE_DIR = Path(os.environ.get("BOOK_GRAPH_CACHE", str(Path.home() / ".cache/book-graph")))
+VERSION = "1.11.1"  # 与 kimi.plugin.json 的 version 保持一致；也写进生成页面的页脚
 
 PROVIDERS = {
     "deepseek": {
@@ -125,6 +137,10 @@ def get_provider(cfg):
         die(f"未知 provider：{p}（可选 {list(PROVIDERS)}）")
     base = dict(PROVIDERS[p])
     base.update({k: cfg[k] for k in ("base_url", "model", "price_in", "price_out") if k in cfg})
+    official = PROVIDERS[p]["base_url"].rstrip("/")
+    if base["base_url"].rstrip("/") != official:
+        print(f"  [警告] base_url 不是官方地址（{base['base_url']}）；"
+              f"你的 API key 会发给这个主机，确认你信任它再用。", file=sys.stderr)
     if not cfg.get("api_key"):
         die(f"未配置 API key。请先运行：\n"
             f"  python3 scripts/book_graph.py config --provider {p} --key sk-你的key\n"
@@ -133,9 +149,58 @@ def get_provider(cfg):
     return p, base
 
 
-def die(msg):
+def die(msg, code=1):
     print(f"[错误] {msg}", file=sys.stderr)
-    sys.exit(1)
+    sys.exit(code)
+
+
+# ---------------- 花费确认 ----------------
+CONFIRM_TIMEOUT = 60   # 交互确认最长等待秒数；agent 宿主分配 pty 时不至于永久挂起
+EXIT_CANCELLED = 2     # 未按预期完成（取消/超时/非交互），自动化可据此区分成功
+
+
+def read_line_with_timeout(prompt, timeout, stream=None):
+    """读一行；超时返回 None，EOF 返回 ""。守护线程实现，超时后进程可正常退出。"""
+    import threading
+    stream = stream or sys.stdin
+    box = {}
+
+    def _read():
+        try:
+            box["line"] = stream.readline()
+        except Exception:            # noqa: BLE001 — 任何读失败都按 EOF 处理
+            box["line"] = ""
+
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    t = threading.Thread(target=_read, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        return None
+    line = box.get("line")
+    return "" if line is None else line
+
+
+def confirm_spend(cost, assume_yes=False, stdin_isatty=True, reader=None, cost_text=None):
+    """花费确认的唯一决策点（纯逻辑，可单测）。返回 (approved, reason)。
+
+    reason ∈ assume_yes / approved / declined / timeout / eof / noninteractive
+    取消、超时、非交互一律不算成功，调用方应以 EXIT_CANCELLED 退出。
+    """
+    if assume_yes:
+        return True, "assume_yes"
+    if not stdin_isatty:
+        return False, "noninteractive"
+    shown = cost_text or f"约 ¥{cost:.2f}"
+    reader = reader or (lambda p: read_line_with_timeout(p, CONFIRM_TIMEOUT))
+    line = reader(f"确认按以上估算（{shown}）调用 API？"
+                  f"输入 yes 继续（{CONFIRM_TIMEOUT} 秒无输入视为取消）：")
+    if line is None:
+        return False, "timeout"
+    if line == "":
+        return False, "eof"
+    return (True, "approved") if line.strip().lower() in ("yes", "y") else (False, "declined")
 
 
 # ---------------- API 调用 ----------------
@@ -147,6 +212,7 @@ def chat(messages, prov, json_mode=True, max_tokens=8000, return_finish=False):
     data = json.dumps(body).encode("utf-8")
     last = None
     for attempt in range(1, MAX_RETRIES + 1):
+        retry_after = None
         try:
             req = urllib.request.Request(url, data=data, method="POST", headers={
                 "Content-Type": "application/json",
@@ -161,6 +227,7 @@ def chat(messages, prov, json_mode=True, max_tokens=8000, return_finish=False):
         except urllib.error.HTTPError as e:
             detail = e.read().decode("utf-8", "ignore")[:500]
             last = f"HTTP {e.code}: {detail}"
+            retry_after = _retry_after_seconds(e)
             if e.code in (401, 403):
                 die(f"API 鉴权失败（{e.code}）。请检查 config 里的 key 是否有效：{CONFIG_PATH}")
             if e.code == 404 and "model" in detail.lower():
@@ -168,10 +235,24 @@ def chat(messages, prov, json_mode=True, max_tokens=8000, return_finish=False):
                     f"然后运行 config 命令更新 model。")
         except Exception as e:
             last = f"{type(e).__name__}: {e}"
-        wait = 5 * attempt
-        print(f"  [重试 {attempt}/{MAX_RETRIES}] {last}，{wait}s 后继续…", file=sys.stderr)
+        # 退避：指数 + 抖动（避免多进程同时重试）；429 优先尊重服务端 Retry-After
+        wait = min(60.0, 2.0 ** attempt) * random.uniform(0.5, 1.5)
+        if retry_after is not None:
+            wait = max(wait, retry_after)
+        print(f"  [重试 {attempt}/{MAX_RETRIES}] {last}，{wait:.1f}s 后继续…", file=sys.stderr)
         time.sleep(wait)
     die(f"API 调用失败：{last}")
+
+
+def _retry_after_seconds(e):
+    """读 429/5xx 响应头里的 Retry-After（秒）；没有或非法返回 None。"""
+    try:
+        ra = e.headers.get("Retry-After")
+        if ra is None:
+            return None
+        return max(0.0, min(120.0, float(ra)))
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 def parse_json_loose(text):
@@ -250,8 +331,12 @@ def read_epub(path):
                 if name in z.namelist():
                     ordered.append(name)
     if not ordered:
-        ordered = sorted(n for n in z.namelist()
-                         if n.lower().endswith((".xhtml", ".html", ".htm")))
+        htmls = [n for n in z.namelist()
+                 if n.lower().endswith((".xhtml", ".html", ".htm"))]
+        if opf_name and htmls:
+            print("  [警告] epub 的 OPF 解析出 0 个章节（常见于命名空间/相对路径/URL 编码），"
+                  f"已退回按文件名扫 {len(htmls)} 个 HTML，章节顺序可能不准。", file=sys.stderr)
+        ordered = sorted(htmls)
     texts = []
     for name in ordered:
         raw = z.read(name).decode("utf-8", "ignore")
@@ -259,6 +344,87 @@ def read_epub(path):
         if t:
             texts.append(t)
     return "\n\n".join(texts)
+
+
+_BOMS = ((b"\xef\xbb\xbf", "utf-8-sig"),
+         (b"\xff\xfe\x00\x00", "utf-32"),
+         (b"\x00\x00\xfe\xff", "utf-32"),
+         (b"\xff\xfe", "utf-16"),
+         (b"\xfe\xff", "utf-16"))
+# 判断"像不像正常文本"的允许字符：中英文数字 + 常见中英文标点
+_TEXT_OK = set("，。！？；：、“”‘’（）《》〈〉【】…—·") | set(".,!?;:\"'()[]{}")
+
+
+def _looks_like_utf16(raw):
+    """没有 BOM 的 UTF-16 会被 gb18030"成功"解码成乱码——先按字节规律认出来。"""
+    if len(raw) < 8:
+        return None
+    s = raw[:8192]
+    even = s[0::2]
+    odd = s[1::2]
+    even_nul = even.count(0) / max(len(even), 1)
+    odd_nul = odd.count(0) / max(len(odd), 1)
+    if odd_nul > 0.6 and even_nul < 0.2:
+        return "utf-16-le"
+    if even_nul > 0.6 and odd_nul < 0.2:
+        return "utf-16-be"
+    return None
+
+
+def _text_sanity(text):
+    """解出来的东西是不是人话：拒绝 NUL、大量控制字符、或大量不可读符号。"""
+    if not text or not text.strip():
+        return False
+    if text.count("\x00") > len(text) * 0.001:
+        return False
+    sample = text[:20000]
+    ctrl = sum(1 for ch in sample if ord(ch) < 32 and ch not in "\n\r\t")
+    if ctrl > len(sample) * 0.01:
+        return False
+    ok = sum(1 for ch in sample if ch.isalnum() or ch in _TEXT_OK or ch in " \n\r\t")
+    return ok / max(len(sample), 1) > 0.85
+
+
+def decode_book_bytes(raw):
+    """把书稿字节解成文本。解不出/像乱码就明确报错，绝不静默返回一堆垃圾。
+
+    顺序：BOM → UTF-16 无 BOM 的字节规律 → utf-8 → gb18030 → big5（后者必须通过"像人话"检查）。
+    """
+    for bom, enc in _BOMS:
+        if raw.startswith(bom):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                die(f"文件以 {enc} BOM 开头，但按 {enc} 解码失败，可能文件已损坏。")
+    guess = _looks_like_utf16(raw)
+    if guess:
+        try:
+            text = raw.decode(guess)
+            if _text_sanity(text):
+                return text
+        except UnicodeDecodeError:
+            pass
+    decoded = []
+    for enc in ("utf-8", "gb18030", "big5"):
+        try:
+            decoded.append((enc, raw.decode(enc)))
+        except UnicodeDecodeError:
+            continue
+    for _enc, text in decoded:
+        if _text_sanity(text):
+            return text
+    # gb18030 几乎能"解码"任何字节，所以中文 UTF-16 无 BOM 时前面会全部失败——这里补一刀
+    for enc in ("utf-16-le", "utf-16-be"):
+        try:
+            text = raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        if _text_sanity(text):
+            return text
+    die("文本编码无法识别（试过 utf-8 / gb18030 / big5 / utf-16，结果都不像正常中文文本）。\n"
+        "常见原因是：① 文件是 UTF-16（记事本「另存为 → Unicode」）——请另存为 UTF-8；\n"
+        "② 文件其实是 PDF/Word 改了后缀；③ 文件已损坏。\n"
+        "用记事本或 VS Code 打开后「另存为 UTF-8」再试一次。")
 
 
 def read_book(path):
@@ -270,14 +436,7 @@ def read_book(path):
         text = read_epub(p)
     elif suf in (".txt", ".md", ".markdown"):
         raw = p.read_bytes()
-        for enc in ("utf-8", "gb18030", "big5"):
-            try:
-                text = raw.decode(enc)
-                break
-            except UnicodeDecodeError:
-                continue
-        else:
-            die("文本编码无法识别（尝试了 utf-8 / gb18030 / big5）")
+        text = decode_book_bytes(raw)
     else:
         die(f"暂不支持 {suf} 格式（支持 .txt / .md / .epub；扫描版 PDF 不支持）")
     if len(text) < 5000:
@@ -289,9 +448,32 @@ CHAPTER_RE = re.compile(
     r"^\s*(第[0-9０-９一二三四五六七八九十百千零两]+[章回节卷部][：: ]?[^\n]{0,30}|"
     r"(?:Chapter|CHAPTER|Ch\.?)\s+[0-9IVX]+[^\n]{0,40})\s*$", re.MULTILINE)
 
+# 老式排版：整章标题只有一个数字（骆驼祥子、大量民国/现代版本都是「一」「二」…）
+# 注意 \r?：Windows 保存的 txt 是 CRLF，只写 $ 的话「一\r」匹配不上
+BARE_NUM_RE = re.compile(r"^[ \t　]*([一二三四五六七八九十百]{1,3})[ \t　]*\r?$", re.MULTILINE)
+
+
+def bare_number_marks(text, min_marks=5, min_body=200):
+    """「裸数字章节」识别：整行就是「一」「二」「二十四」。
+
+    两道闸防止误判：至少 5 个这样的行，且相邻两个行之间、以及最后一个之后，
+    正文都不少于 min_body 字——诗集/目录/列表会被这两道闸挡掉。
+    """
+    marks = list(BARE_NUM_RE.finditer(text))
+    if len(marks) < min_marks:
+        return []
+    for i in range(len(marks) - 1):
+        if len(text[marks[i].end():marks[i + 1].start()].strip()) < min_body:
+            return []
+    if len(text[marks[-1].end():].strip()) < min_body:
+        return []
+    return marks
+
 
 def split_chapters(text):
     marks = list(CHAPTER_RE.finditer(text))
+    if len(marks) < 3:
+        marks = bare_number_marks(text)      # 退一步试「一」「二」这种老式排版
     chapters = []
     if len(marks) >= 3:
         for i, m in enumerate(marks):
@@ -299,7 +481,11 @@ def split_chapters(text):
             chapters.append((m.group(1).strip(), text[m.start():end]))
     else:
         chapters = [("全文", text)]
-    return [(t, b) for t, b in chapters if len(b.strip()) > 200]
+    kept = [(t, b) for t, b in chapters if len(b.strip()) > 200]
+    if kept:
+        return kept
+    # 全是"看起来很短的章节"（诗集、语录、每章只有一两行）——不能返回空表，否则一个字都不抽
+    return [("全文", text)]
 
 
 def split_oversize(title, body, max_chars):
@@ -339,18 +525,55 @@ def pack_chunks(chapters, max_chars=40000):
     for chs in chunks:
         t0 = chs[0][0]
         t1 = chs[-1][0]
-        label = t0 if t0 == t1 else f"{t0} ~ {t1}"
+        if t0 == t1 == "全文":
+            # 没识别到章节标题时，别让每一块都叫「全文」——时间轴会变成 17 个同名刻度
+            label = f"第{len(out) + 1}块"
+        else:
+            label = t0 if t0 == t1 else f"{t0} ~ {t1}"
         body = "\n\n".join(b for _, b in chs)
         out.append({"range": label, "text": body})
     return out
 
 
+def warn_if_no_chapters(chapters):
+    """没识别到回目/章节时明确说一声，而不是让时间轴假装有 17 个刻度。"""
+    if len(chapters) == 1 and chapters[0][0] == "全文":
+        print("  [提示] 没有识别到章节标题（第X回 / 第X章 / Chapter N）："
+              "分块将按「第N块」标注，时间轴按处理块推进，不代表回目。", file=sys.stderr)
+        return True
+    return False
+
+
 def estimate_cost(text, n_chunks, prov):
-    # 中文字符≈1 token 的保守估法；分类体系1次 + 抽取1轮 + 归并1轮
+    """上限估算（按"人物密集"的书校准：三国全本 60 万字 / 17 块 → 实测输出 21.2 万 token）。
+
+    输出才是大头：每条关系都要模型照抄一句原文。人物稀疏的小说（如骆驼祥子）每块输出
+    只有 1~2 千 token，比这里低 6 倍——所以对外展示要配合 estimate_cost_range 给区间。
+    """
     est_in = len(text) * 1.0 + n_chunks * 1500 + 21000
-    est_out = n_chunks * 3000 + 31000
+    est_out = n_chunks * 9000 + 21000
+    est_out += 3000 * max(1, (n_chunks * 40 + 59) // 60)  # 归并：每 60 簇一批
+    if len(text) >= 20000:                                # 覆盖补抽：片段 + 名单
+        est_in += 12000
+        est_out += 2500
     cost = est_in / 1e6 * prov["price_in"] + est_out / 1e6 * prov["price_out"]
     return est_in, est_out, cost
+
+
+def estimate_cost_range(text, n_chunks, prov):
+    """费用区间 (下限, 上限)。
+
+    下限按"人物稀疏的现代小说"（每块约 1 千输出），上限按"人物密集的古典小说"
+    （每块约 9 千输出）。两者实测差约 6 倍——给一个假精确的数字比给区间更误导人。
+    """
+    hi = estimate_cost(text, n_chunks, prov)
+    lo_in = len(text) * 0.78 + n_chunks * 700 + 7000
+    lo_out = n_chunks * 900 + 800
+    if len(text) >= 20000:
+        lo_in += 8000
+        lo_out += 1500
+    lo_cost = lo_in / 1e6 * prov["price_in"] + lo_out / 1e6 * prov["price_out"]
+    return (lo_in, lo_out, lo_cost), hi
 
 
 # ---------------- 分块抽取与归并 ----------------
@@ -382,9 +605,132 @@ def propose_taxonomy(title, chunks, prov):
     return list(DEFAULT_TAXONOMY), {"prompt_tokens": 0, "completion_tokens": 0}
 
 
+# ---------------- 原文同现句（零 token，纯字符串匹配） ----------------
+QUOTE_MIN, QUOTE_MAX = 8, 120
+_QUOTE_STRIP = "「」『』“”\"'‘’()（）【】《》、，, "
+_SENT_SPLIT = re.compile(r"(?<=[。！？!?…；」])")
+
+
+def find_pair_quote(text, names_a, names_b, max_len=QUOTE_MAX):
+    """从一段原文里找一句同时提到双方（含别称）的话，找不到返回 None。
+
+    只保证「正文里有这么一句同时提到这两个人」，不保证这句话描述的正是模型给出的那层关
+    系——所以对外叫「原文同现句」而不是「出处」，不制造伪权威。
+    优先两人常用名同现（names_x[0]），其次句子更短。
+    """
+    primary_a, primary_b = names_a[0], names_b[0]
+    best = None
+    for raw in _SENT_SPLIT.split(text):
+        s = raw.strip().strip(_QUOTE_STRIP).strip()
+        if not (QUOTE_MIN <= len(s) <= max_len):
+            continue
+        if not (any(n and n in s for n in names_a) and any(n and n in s for n in names_b)):
+            continue
+        key = (-(int(primary_a in s) + int(primary_b in s)), len(s))
+        if best is None or key < best[0]:
+            best = (key, s)
+    return best[1] if best else None
+
+
+_WS_RE = re.compile(r"[\s\u3000]+")
+
+
+def verify_quote(raw, text):
+    """模型摘的原文句必须逐字出现在本块正文里才收。
+
+    改写、拼接、自己造句的一律丢弃——宁可没有摘句，也不要一句"看起来像原文"的假证据。
+    比对时只忽略空白差异（换行、全角空格），不改字。
+    """
+    q = str(raw or "").strip()
+    if len(q) < 4:
+        return ""
+    return q[:140] if _WS_RE.sub("", q) in _WS_RE.sub("", text) else ""
+
+
+def attach_quotes(chars, text):
+    """给本块抽出的每条关系补一句原文同现句（就地写 quote 字段），返回补上的条数。
+
+    关键点：目标人物的别称未必出现在这条 relation 里，但同一分块抽出的 chars 里通常带着
+    ——先用块内别名表把 target 还原成"这个人所有出现过的写法"，再去正文里找同句。
+    这是兜底路径（主要路径是模型照抄 + verify_quote 逐字回检），
+    实测三国前 20 回：只靠这条兜底是 20%，加上模型摘句后到 96%。
+    """
+    alias_map = {}
+    for c in chars:
+        keys = [c.get("name", "")] + list(c.get("aliases") or [])
+        keys = [k for k in keys if k]
+        for k in keys:
+            alias_map.setdefault(norm_name(k), keys)
+
+    n = 0
+    for c in chars:
+        side_a = [c.get("name", "")] + list(c.get("aliases") or [])
+        for r in c.get("relations") or []:
+            if r.get("quote"):
+                continue
+            tgt = str(r.get("target", "") or "")
+            side_b = alias_map.get(norm_name(tgt)) or [tgt]
+            q = find_pair_quote(text, side_a, side_b)
+            if q:
+                r["quote"] = q
+                n += 1
+    return n
+
+
+def safe_int(value, default=3, lo=None, hi=None):
+    """模型偶尔把数字字段写成「重要/高/三级」——不能因此崩掉整轮（钱已经花了）。"""
+    try:
+        n = int(str(value).strip())
+    except (TypeError, ValueError):
+        try:
+            n = int(float(str(value).strip()))
+        except (TypeError, ValueError):
+            n = default
+    if lo is not None:
+        n = max(lo, n)
+    if hi is not None:
+        n = min(hi, n)
+    return n
+
+
+def normalize_chars_payload(data, text, taxonomy):
+    """把模型返回的 characters 洗成内部结构（抽取与补抽共用）。返回 (chars, stats)。"""
+    rel_codes = {t["rel"] for t in taxonomy}
+    chars = []
+    n_dropped_rel = 0    # rel 代码不在本书分类体系中，被丢弃
+    n_truncated_rel = 0  # 超过单角色 20 条上限，被截断
+    for c in data.get("characters") or []:
+        if not isinstance(c, dict) or not c.get("name"):
+            continue
+        raw_rels = [r for r in (c.get("relations") or [])
+                    if isinstance(r, dict) and r.get("target")]
+        valid = [r for r in raw_rels if r.get("rel") in rel_codes]
+        n_dropped_rel += len(raw_rels) - len(valid)
+        n_truncated_rel += max(0, len(valid) - 20)
+        chars.append({
+            "name": str(c.get("name", "")).strip(),
+            "aliases": [str(a).strip() for a in (c.get("aliases") or []) if str(a).strip()][:8],
+            "en": str(c.get("en", "") or "").strip(),
+            "importance": safe_int(c.get("importance", 3), 3, 1, 5),
+            "group_hint": str(c.get("group_hint", "") or "").strip(),
+            "bio": str(c.get("bio", "") or "").strip()[:200],
+            "relations": [
+                {"target": str(r.get("target", "")).strip(), "rel": str(r.get("rel", "")).strip(),
+                 "note": str(r.get("note", "")).strip()[:60],
+                 "quote": verify_quote(r.get("quote"), text)}
+                for r in valid[:20]
+            ],
+        })
+    # 模型摘句逐字校验通过后，剩下的再走字符串匹配兜底（繁体原文 / 改写过的摘句）
+    n_model = sum(1 for c in chars for r in c["relations"] if r["quote"])
+    n_quote = attach_quotes(chars, text)
+    return chars, {"dropped_rel": n_dropped_rel, "truncated_rel": n_truncated_rel,
+                   "quoted": n_model + n_quote, "model_quoted": n_model,
+                   "matched": n_quote}
+
+
 def extract_chunk(chunk, prov, taxonomy):
     """抽取一个分块，最多 4 次尝试（含修复追问）。失败抛 ChunkFailed，由调用方决定跳过或中止。"""
-    rel_codes = {t["rel"] for t in taxonomy}
     tax_lines = "\n".join(f'   {t["rel"]} {t["label"]}（{t.get("def", "")}）' for t in taxonomy)
     prompt = (PROMPT_EXTRACT.replace("{taxonomy}", tax_lines)
                             .replace("{range}", chunk["range"])
@@ -408,34 +754,23 @@ def extract_chunk(chunk, prov, taxonomy):
         data = None
     if data is None:
         raise ChunkFailed(chunk["range"])
-    chars = []
-    n_dropped_rel = 0    # rel 代码不在本书分类体系中，被丢弃
-    n_truncated_rel = 0  # 超过单角色 20 条上限，被截断
-    for c in data["characters"]:
-        if not isinstance(c, dict) or not c.get("name"):
-            continue
-        raw_rels = [r for r in (c.get("relations") or [])
-                    if isinstance(r, dict) and r.get("target")]
-        valid = [r for r in raw_rels if r.get("rel") in rel_codes]
-        n_dropped_rel += len(raw_rels) - len(valid)
-        n_truncated_rel += max(0, len(valid) - 20)
-        chars.append({
-            "name": str(c.get("name", "")).strip(),
-            "aliases": [str(a).strip() for a in (c.get("aliases") or []) if str(a).strip()][:8],
-            "en": str(c.get("en", "") or "").strip(),
-            "importance": max(1, min(5, int(c.get("importance", 3) or 3))),
-            "group_hint": str(c.get("group_hint", "") or "").strip(),
-            "bio": str(c.get("bio", "") or "").strip()[:200],
-            "relations": [
-                {"target": str(r.get("target", "")).strip(), "rel": str(r.get("rel", "")).strip(),
-                 "note": str(r.get("note", "")).strip()[:60]}
-                for r in valid[:20]
-            ],
-        })
-    return chars, usage, {"dropped_rel": n_dropped_rel, "truncated_rel": n_truncated_rel}
+    chars, stats = normalize_chars_payload(data, chunk["text"], taxonomy)
+    return chars, usage, stats
+
+
+# 异体字 / 繁简混写的折叠表：只影响匹配键，不改显示名。
+# 真实书稿里同一个人的名字常有两种写法（朱儁 / 朱雋、麴义 / 曲义），
+# 不折叠就会在图上变成两个人。表可递增，加一项只影响匹配，风险很低。
+_VARIANT_FOLD = str.maketrans({
+    "儁": "俊", "雋": "俊", "麴": "曲", "紘": "纮", "惇": "敦",
+    "叡": "睿", "顒": "颙", "濬": "浚", "峯": "峰", "傑": "杰",
+    "彥": "彦", "辯": "辩", "龐": "庞", "龎": "庞", "峴": "岘",
+})
 
 
 def norm_name(s):
+    """归一化成匹配键：折叠异体字/繁简混写、去标点空格、转小写。只用于匹配，不改显示名。"""
+    s = str(s or "").translate(_VARIANT_FOLD)
     return re.sub(r"[\s·・,，.。!！?？:：'\"“”‘’()（）《》〈〉\[\]【】\-—_~～]", "", s).lower()
 
 
@@ -486,29 +821,161 @@ def usable_keys(c):
     return {k for k in keys if len(k) >= 2 and not _is_generic_title(k)} or {name}
 
 
-def cluster_characters(all_chars):
-    """按名字/别称精确匹配做并查集聚类。"""
-    clusters = []          # 每项: {"names": set, "chars": [ ... ]}
-    index = {}           # norm_name -> cluster idx
+_NICK_HEAD = ("阿", "小", "老")
+_NICK_TAIL = ("儿", "爷", "公", "郎", "娘", "哥")
+
+
+def _nickname_like(name):
+    """昵称/尊称形态（阿瞒、宝二爷、孙郎）——这类称呼常与正名并存，是重复的主要来源。"""
+    return bool(name) and (name[0] in _NICK_HEAD or name.endswith(_NICK_TAIL))
+
+
+_SURNAME_GUARD_MIN_MENTIONS = 2
+# 「X家的 / X氏 / X夫人」是关系称呼不是名字本身，遇到要拦
+_RELATIONAL_SUFFIX = ("家的", "媳妇", "夫人", "氏", "娘子", "太太", "老母", "婆婆")
+
+
+def _same_surname_guard(cl_a, cl_b, name_counts, key=None, min_mentions=_SURNAME_GUARD_MIN_MENTIONS):
+    """同姓守卫：两簇主名里是否存在「同姓、各有独立戏份（top-level 出现 ≥ min_mentions 次）、
+    非昵称」的危险对。有则返回 (pa, pb)，无则 None。
+
+    例外：桥键就是某一方自己的名字（如来 / 如来佛祖、沙悟净 / 沙僧、玉皇大帝 / 玉帝）时，
+    多半是同一人物的长短称呼，放行；但「X / X家的（妻）」这类关系称呼仍拦。
+    """
+    for pa in cl_a.get("primary", ()):
+        if not pa:
+            continue
+        for pb in cl_b.get("primary", ()):
+            if not pb or pa == pb:
+                continue
+            if pa[0] != pb[0]:
+                continue
+            if _nickname_like(pa) or _nickname_like(pb):
+                continue
+            if name_counts.get(pa, 0) < min_mentions or name_counts.get(pb, 0) < min_mentions:
+                continue
+            if key is not None and key in (pa, pb):
+                longer = pa if len(pa) >= len(pb) else pb
+                if any(longer.endswith(suf) for suf in _RELATIONAL_SUFFIX):
+                    return pa, pb
+                continue
+            return pa, pb
+    return None
+
+
+def _strip_alias_key(cl, key):
+    """从簇内每个角色的 aliases 里抹掉 norm == key 的写法——拆掉这条危险别名桥，
+    让下游（模型归并 / 回联原始簇）再也看不到它，杜绝被并回同姓的另一个人。"""
+    for c in cl["chars"]:
+        aliases = c.get("aliases") or []
+        keep = [a for a in aliases if norm_name(a) != key]
+        if len(keep) != len(aliases):
+            c["aliases"] = keep
+
+
+def _rep_primary(cl):
+    """簇内戏份最多（top-level 出现次数最多）的主名，用于审计日志的可读展示。"""
+    counts = {}
+    for c in cl["chars"]:
+        n = str(c.get("name") or "").strip()
+        if n:
+            counts[n] = counts.get(n, 0) + 1
+    return max(counts, key=lambda n: (counts[n], -len(n))) if counts else ""
+
+
+def cluster_characters(all_chars, blocked=None):
+    """按名字/别称精确匹配做并查集聚类，带「同姓守卫」。
+
+    两阶段：先只按主名（norm 化后的 name）分组——同名必同人，异体字折叠也在这里发生；
+    再用别名桥接（某簇别名恰好是另一簇主名，或共享别名）尝试合并，但若触发
+    `_same_surname_guard` 判为危险桥接，就拒绝合并、保持两簇独立，并把这条桥接记进
+    blocked（供缓存 alias_merge_log 审计、可回滚）。
+
+    旧实现把别名无条件当桥：某个分块把「刘璋」错写成「刘备」的别名，就能把整簇刘璋
+    并进刘备、人直接消失。现在主名与别名分开，别名桥要过同姓守卫这一关。
+    """
+    name_counts = {}
+    raw_of = {}
     for c in all_chars:
-        keys = usable_keys(c)
-        keys.discard("")
-        hit = sorted({index[k] for k in keys if k in index})  # 去重，避免自合并
-        if hit:
-            i = hit[0]
-            clusters[i]["chars"].append(c)
-            for k in keys:
-                index[k] = i
-            for j in hit[1:]:  # 合并被别名桥接的簇
-                for k, v in list(index.items()):
-                    if v == j:
-                        index[k] = i
-                clusters[i]["chars"].extend(clusters[j]["chars"])
-                clusters[j]["chars"] = []
-        else:
-            index.update({k: len(clusters) for k in keys})
-            clusters.append({"names": keys, "chars": [c]})
-    return [cl for cl in clusters if cl["chars"]]
+        k = norm_name(c.get("name", ""))
+        if k:
+            name_counts[k] = name_counts.get(k, 0) + 1
+            raw_of.setdefault(k, str(c.get("name") or "").strip())
+
+    # ---- 第一阶段：按主名分组 ----
+    by_name = {}
+    for c in all_chars:
+        p = norm_name(c.get("name", ""))
+        if not p:
+            continue
+        by_name.setdefault(p, []).append(c)
+
+    clusters = [{"names": {p}, "primary": {p}, "chars": chars} for p, chars in by_name.items()]
+
+    def alias_keys(cl):
+        ks = set()
+        for c in cl["chars"]:
+            ks |= usable_keys(c) - cl["primary"]
+        return ks
+
+    for cl in clusters:
+        cl["names"] |= alias_keys(cl)
+
+    # ---- 第二阶段：别名桥接（并查集 + 同姓守卫）----
+    parent = list(range(len(clusters)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    key_idx = {}
+    for i, cl in enumerate(clusters):
+        for k in cl["names"]:
+            key_idx.setdefault(k, []).append(i)
+
+    blocked_pairs = set()
+    for k, idxs in key_idx.items():
+        for i in idxs:
+            for j in idxs:
+                if i >= j:
+                    continue
+                ri, rj = find(i), find(j)
+                if ri == rj:
+                    continue
+                off = _same_surname_guard(clusters[ri], clusters[rj], name_counts, key=k)
+                if off:
+                    pa, pb = off
+                    pair = frozenset((pa, pb))
+                    if pair not in blocked_pairs:
+                        blocked_pairs.add(pair)
+                        if blocked is not None:
+                            blocked.append({"a": raw_of.get(pa, pa), "b": raw_of.get(pb, pb),
+                                            "key": k, "why": "同姓守卫（各有独立戏份）"})
+                    # 拆桥：把这条危险别名从两簇抹掉，下游（模型归并/回联）再也看不到它
+                    for cl in (clusters[ri], clusters[rj]):
+                        if k not in cl["primary"]:
+                            cl["names"].discard(k)
+                        _strip_alias_key(cl, k)
+                    continue
+                parent[rj] = ri
+                clusters[ri]["primary"] |= clusters[rj]["primary"]
+                clusters[ri]["names"] |= clusters[rj]["names"]
+
+    groups = {}
+    for i in range(len(clusters)):
+        groups.setdefault(find(i), []).append(i)
+
+    out = []
+    for _root, idxs in groups.items():
+        chars, primary, names = [], set(), set()
+        for i in idxs:
+            chars.extend(clusters[i]["chars"])
+            primary |= clusters[i]["primary"]
+            names |= clusters[i]["names"]
+        out.append({"names": names, "primary": primary, "chars": chars})
+    return out
 
 
 def summarize_clusters(clusters):
@@ -530,17 +997,403 @@ def summarize_clusters(clusters):
     return out
 
 
-def merge_clusters(clusters, prov):
+def alias_candidates(merged, limit=40):
+    """挑出「疑似同一人的两个称呼」，交给模型判定。纯启发式粗筛：宁可漏，不可错。
+
+    只认三种形态：一方称呼包含另一方（宝二爷 / 宝玉）、同姓且共享另一个字、
+    共享两字却不同姓。同姓只共享姓氏的（刘备 / 刘表）不进候选——那是最常见的误合并来源。
+    """
+    by_char = {}
+    for i, m in enumerate(merged):
+        for ch in set(norm_name(m["name"])):
+            by_char.setdefault(ch, set()).add(i)
+
+    scored, seen = [], set()
+    for ch, idxs in by_char.items():
+        if len(idxs) < 2 or len(idxs) > 80:
+            continue
+        for i in idxs:
+            for j in idxs:
+                if i >= j or (i, j) in seen:
+                    continue
+                seen.add((i, j))
+                na, nb = norm_name(merged[i]["name"]), norm_name(merged[j]["name"])
+                if len(na) < 2 or len(nb) < 2:
+                    continue
+                shared = len(set(na) & set(nb))
+                same_surname = na[0] == nb[0]
+                if na in nb or nb in na:
+                    scored.append((3, "一方称呼包含另一方", i, j))
+                elif shared >= 1 and (_nickname_like(na) or _nickname_like(nb)):
+                    scored.append((2, "昵称形态且共享字", i, j))
+                elif shared >= 2 and same_surname:
+                    scored.append((2, "同姓且共享另一个字", i, j))
+                elif shared >= 2:
+                    scored.append((1, "共享两字但不同姓", i, j))
+
+    scored.sort(key=lambda x: (-x[0], x[2], x[3]))
+    out, used = [], set()
+    for _score, why, i, j in scored:
+        if len(out) >= limit:
+            break
+        if i in used or j in used:      # 一个人一次只跟一个候选配对，避免连锁误合
+            continue
+        used.add(i)
+        used.add(j)
+        out.append((i, j, why))
+    return out
+
+
+def apply_alias_merges(merged, pairs, max_merges=40):
+    """把确认「同一人」的索引对合并成一条（纯函数）。主名取戏份最多的称呼。"""
+    parent = list(range(len(merged)))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    n = 0
+    for i, j in pairs[:max_merges]:
+        ri, rj = find(i), find(j)
+        if ri != rj:
+            parent[rj] = ri
+            n += 1
+    if n == 0:
+        return merged, 0
+
+    groups = {}
+    for idx in range(len(merged)):
+        groups.setdefault(find(idx), []).append(idx)
+
+    out = []
+    for _root, idxs in groups.items():
+        if len(idxs) == 1:
+            out.append(merged[idxs[0]])
+            continue
+        items = [merged[k] for k in idxs]
+        rep = max(items, key=lambda m: (m["mentions"], m["importance"], -len(m["name"])))
+        item = dict(rep)
+        aliases = []
+        for m in items:
+            for al in [m["name"]] + list(m["aliases"]):
+                if norm_name(al) != norm_name(rep["name"]) and al not in aliases:
+                    aliases.append(al)
+        item["aliases"] = aliases[:12]
+        item["mentions"] = sum(m["mentions"] for m in items)
+        item["importance"] = max(m["importance"] for m in items)
+        item["bio"] = max((m["bio"] for m in items), key=len, default="")
+        if not item.get("group_hint"):
+            item["group_hint"] = next((m["group_hint"] for m in items if m["group_hint"]), "")
+        out.append(item)
+    out.sort(key=lambda m: (-m["importance"], -m["mentions"], m["name"]))
+    return out, n
+
+
+def disambiguate_aliases(merged, prov, usage_sink=None, limit=40, max_merges=40):
+    """一次小调用判定候选对，确认后合并。没有候选就完全不调 API（零成本）。"""
+    cands = alias_candidates(merged, limit)
+    if not cands:
+        return merged, {"candidates": 0, "merged": 0, "pairs": []}
+
+    pairs = []
+    for i, j, why in cands:
+        a, b = merged[i], merged[j]
+        pairs.append({"a": a["name"], "b": b["name"], "为什么可疑": why,
+                      "a_别称": a["aliases"][:5], "b_别称": b["aliases"][:5],
+                      "a_权重": a["importance"], "b_权重": b["importance"],
+                      "a_提及": a["mentions"], "b_提及": b["mentions"],
+                      "a_阵营": a["group_hint"], "b_阵营": b["group_hint"],
+                      "a_简介": a["bio"][:50], "b_简介": b["bio"][:50]})
+    messages = [{"role": "system", "content": PROMPT_MERGE_SYSTEM},
+                {"role": "user", "content": PROMPT_ALIAS_DEDUP.replace(
+                    "{pairs}", json.dumps(pairs, ensure_ascii=False))}]
+    data = None
+    for attempt in range(3):
+        content, usage, finish = chat(messages, prov, max_tokens=4000, return_finish=True)
+        if usage_sink is not None:
+            for k in usage_sink:
+                usage_sink[k] += usage.get(k, 0)
+        data = parse_json_loose(content)
+        if isinstance(data, dict) and isinstance(data.get("merges"), list) and finish == "stop":
+            break
+        print(f"  [别名消歧重试 {attempt+1}/3] 输出解析失败或被截断", file=sys.stderr)
+        messages = messages + [{"role": "assistant", "content": content},
+                               {"role": "user", "content": "请重新输出完整合法的 JSON。"}]
+        data = None
+    if data is None:
+        print("  [警告] 别名消歧失败，保持原样（只是图上可能多几个人）", file=sys.stderr)
+        return merged, {"candidates": len(cands), "merged": 0, "pairs": []}
+
+    index = {norm_name(m["name"]): i for i, m in enumerate(merged)}
+    decisions, details = [], []
+    for d in data["merges"]:
+        if not isinstance(d, dict) or not d.get("same"):
+            continue
+        i = index.get(norm_name(str(d.get("a", ""))))
+        j = index.get(norm_name(str(d.get("b", ""))))
+        if i is None or j is None or i == j:
+            continue
+        decisions.append((i, j))
+        details.append({"a": merged[i]["name"], "b": merged[j]["name"],
+                        "why": str(d.get("why", ""))[:40]})
+    merged, n = apply_alias_merges(merged, decisions, max_merges)
+    if n:
+        print(f"  别名消歧：候选 {len(cands)} 对 → 合并 {n} 对", file=sys.stderr)
+    return merged, {"candidates": len(cands), "merged": n, "pairs": details[:40]}
+
+
+# ---------------- 覆盖补抽：正文高频、但没被抽出来的名字 ----------------
+_CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
+# 出现在这些字里，基本可以断定不是人名（文言/白话虚词、代词、数词、方位词）
+_NON_NAME_CHARS = set(
+    "的了着是在和与與而其之乎者也乃遂即皆吾汝余爾尔你他她它我某等诸諸凡未经經已不无無有可莫勿毋"
+    "曰說说謂谓道問问答云言令遣使召見见遇至到同共相為为以于於則则所自從从被把將将又亦便却卻还還"
+    "只但若如似得用由因故此彼何誰谁那這这些一二三四五六七八九十百千萬万上下左右前後后中內内外"
+    "大小多少長长短高低头頭尾首每各众人"
+)
+_NON_NAME_TAIL = ("州", "城", "关", "關", "郡", "县", "縣", "寨", "军", "軍", "营", "營",
+                  "台", "臺", "宫", "宮", "殿", "门", "門", "府", "第", "回", "卷", "事")
+# 人名常出现的上下文（文言）：前面是"与/令/遣/见"，或后面接"曰/说/道/怒"
+_NAME_CTX_BEFORE = set("與与令遣使見见召拜殺杀問问謂谓從从")
+_NAME_CTX_AFTER = set("曰說说道答怒喜遂乃引領领率")
+
+
+def _context_hits(text, gram):
+    """统计这个片段出现在"像人名"的上下文里的次数（用来压掉「今日」「不可」这类高频词）。"""
+    n, start = 0, 0
+    while True:
+        i = text.find(gram, start)
+        if i < 0:
+            return n
+        before = text[i - 1] if i > 0 else ""
+        after = text[i + len(gram)] if i + len(gram) < len(text) else ""
+        if before in _NAME_CTX_BEFORE or after in _NAME_CTX_AFTER:
+            n += 1
+        start = i + len(gram)
+
+
+def candidate_names(text, known, limit=40, min_count=4):
+    """从正文里挑「出现次数多、但没被抽出来」的疑似人名（纯统计，交给模型复核）。
+
+    三重粗筛：文言虚词/数词/方位词直接排除；已知人物的名字或别称排除；
+    还要求至少有一次出现在"像人名"的上下文里（与/令/曰/怒…），压掉「今日」「不可」这类高频词。
+    繁体正文会捞出繁体写法，靠补抽调用里的已知名单做最终去重。
+    """
+    known_keys = {norm_name(k) for k in known if k and len(norm_name(k)) >= 2}
+    counts = {}
+    for run in _CJK_RUN.findall(text):
+        for n in (2, 3):
+            for i in range(len(run) - n + 1):
+                gram = run[i:i + n]
+                if any(ch in _NON_NAME_CHARS for ch in gram):
+                    continue
+                counts[gram] = counts.get(gram, 0) + 1
+
+    freq = sorted(((c, g) for g, c in counts.items() if c >= min_count), key=lambda x: (-x[0], x[1]))
+    out = []
+    for _count, gram in freq:
+        if len(out) >= limit:
+            break
+        if any(gram in k or k in gram for k in known_keys):
+            continue
+        if gram.endswith(_NON_NAME_TAIL) or _is_generic_title(gram):
+            continue
+        if _context_hits(text, gram) < 1:
+            continue
+        out.append(gram)
+    return out
+
+
+def pick_snippets(text, names, window=180, cap=9000):
+    """把每个名字在原文里的上下文片段拼起来（合并重叠、限量），作为补抽的证据。"""
+    spans = []
+    for name in names:
+        if not name:
+            continue
+        start = 0
+        while True:
+            i = text.find(name, start)
+            if i < 0:
+                break
+            spans.append((max(0, i - window), min(len(text), i + len(name) + window)))
+            start = i + len(name)
+    spans.sort()
+    merged = []
+    for a, b in spans:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    parts, total = [], 0
+    for a, b in merged:
+        piece = text[a:b]
+        if total + len(piece) > cap:
+            piece = piece[:max(0, cap - total)]
+        if piece:
+            parts.append(piece)
+            total += len(piece)
+        if total >= cap:
+            break
+    return "\n……\n".join(parts)
+
+
+def backfill_missing(chunks, known_names, taxonomy, prov, usage_sink=None,
+                     limit=120, min_count=4):
+    """正文高频但没抽出来的人名 → 定位片段 → 一次定点补抽。返回 (chars, stats)。
+
+    成本：一次调用，输入约 snippet 长度（默认 ≤9000 字）+ 名单，输出受控。
+    收益：把"模型这次没抽到"的人补回来，缓解同一本书重复跑人数波动大的问题。
+    """
+    text = "\n\n".join(c["text"] for c in chunks)
+    known_keys = {norm_name(k) for k in known_names if k}
+    cands = candidate_names(text, known_names, limit=limit, min_count=min_count)
+    if not cands:
+        return [], {"candidates": 0, "found": 0, "names": []}
+
+    snippets = pick_snippets(text, cands)
+    tax_lines = "\n".join(f'   {t["rel"]} {t["label"]}（{t.get("def", "")}）' for t in taxonomy)
+    prompt = (PROMPT_BACKFILL.replace("{taxonomy}", tax_lines)
+                            .replace("{known}", "、".join(known_names[:200]))
+                            .replace("{names}", "、".join(cands))
+                            .replace("{text}", snippets))
+    messages = [{"role": "system", "content": PROMPT_EXTRACT_SYSTEM},
+                {"role": "user", "content": prompt}]
+    data = None
+    for attempt in range(3):
+        content, usage, finish = chat(messages, prov, max_tokens=8000, return_finish=True)
+        if usage_sink is not None:
+            for k in usage_sink:
+                usage_sink[k] += usage.get(k, 0)
+        data = parse_json_loose(content)
+        if isinstance(data, dict) and isinstance(data.get("characters"), list) and finish == "stop":
+            break
+        print(f"  [补抽重试 {attempt+1}/3] 输出解析失败或被截断", file=sys.stderr)
+        messages = messages + [{"role": "assistant", "content": content},
+                               {"role": "user", "content": "请重新输出完整合法的 JSON。"}]
+        data = None
+    if data is None:
+        print("  [警告] 补抽失败，跳过（不影响已完成的部分）", file=sys.stderr)
+        return [], {"candidates": len(cands), "found": 0, "names": []}
+
+    chars, _stats = normalize_chars_payload(data, snippets, taxonomy)
+    kept = []
+    for c in chars:
+        if norm_name(c["name"]) in known_keys:      # 其实就是已知人物，丢
+            continue
+        known_keys.add(norm_name(c["name"]))
+        kept.append(c)
+    return kept, {"candidates": len(cands), "found": len(kept),
+                  "names": [c["name"] for c in kept]}
+
+
+def attach_backfill(chunks, chunk_chars_list, new_chars):
+    """把补抽到的人物挂到它最早出现的那个分块上（按 form/name 在原文里定位）。
+
+    返回受影响的 (分块索引 → 追加后的 chars)，供调用方回写分块缓存。
+    """
+    touched = {}
+    for c in new_chars:
+        forms = [str(c.get("form") or "").strip(), c["name"]] + list(c.get("aliases") or [])
+        forms = [f for f in forms if f]
+        idx = None
+        for i, ch in enumerate(chunks):
+            if any(f in ch["text"] for f in forms):
+                idx = i
+                break
+        if idx is None:
+            idx = len(chunks) - 1     # 定位不到就挂在最后一块，至少不丢人
+        if not any(norm_name(x["name"]) == norm_name(c["name"]) for x in chunk_chars_list[idx]):
+            chunk_chars_list[idx].append(c)
+            touched[idx] = chunk_chars_list[idx]
+    return touched
+
+
+def _entry_keys(e):
+    """归并输出条目的匹配键（与聚类同口径：norm 化 name+aliases，过滤头衔/单字）。"""
+    c = {"name": str(e.get("name", "") or ""), "aliases": e.get("aliases") or []}
+    return usable_keys(c)
+
+
+def uncovered_clusters(in_keys, out_entries):
+    """归并覆盖校验：返回没有任何输出条目接住的输入簇下标。
+
+    每个输入簇的键集必须与至少一个输出条目的键集相交，否则该簇就是被模型静默丢掉的
+    （南华老仙 / 张闿 这类「整簇消失」的来源）。
+    """
+    out_sets = [_entry_keys(e) for e in out_entries if isinstance(e, dict) and e.get("name")]
+    return [i for i, keys in enumerate(in_keys) if keys and not any(keys & o for o in out_sets)]
+
+
+def stub_from_cluster(cl):
+    """覆盖校验没被接住的簇：按原样补回一条归并条目（主名取提及最多，别名/阵营/权重按簇聚合）。"""
+    counts = {}
+    for c in cl["chars"]:
+        n = str(c.get("name") or "").strip()
+        if n:
+            counts[n] = counts.get(n, 0) + 1
+    name = max(counts, key=lambda n: (counts[n], -len(n))) if counts else ""
+    aliases = []
+    for c in cl["chars"]:
+        for a in c.get("aliases") or []:
+            a = str(a).strip()
+            if a and norm_name(a) != norm_name(name) and a not in aliases:
+                aliases.append(a)
+    hints = {}
+    for c in cl["chars"]:
+        h = str(c.get("group_hint") or "").strip()
+        if h:
+            hints[h] = hints.get(h, 0) + 1
+    hint = max(hints, key=hints.get) if hints else ""
+    imp = max((safe_int(c.get("importance"), 1, 1, 5) for c in cl["chars"]), default=1)
+    return {"name": name, "aliases": aliases[:10], "en": "",
+            "group_hint": hint, "importance": imp}
+
+
+def match_merged_to_clusters(m, clusters):
+    """把一个归并条目回联到原始簇，返回 (mentions, bio, extra_aliases)。
+
+    只认领「名字属于本条目」的字符：一个簇被两个条目共享时（如徐晃和管辂都字「公明」，
+    被共享别名并成一簇、模型又正确地拆成两人），各认各的，避免把「徐公明」张冠李戴给管辂。
+    单主名的簇（绝大多数）仍整簇归属，行为与旧版一致。
+    """
+    keys = usable_keys(m)
+    best, bio, mentions = 0, "", 0
+    extra_aliases = set()
+    for cl in clusters:
+        if not (cl["names"] & keys):
+            continue
+        owned = [c for c in cl["chars"] if norm_name(c.get("name", "")) in keys]
+        if not owned and len(cl["primary"]) == 1:
+            owned = cl["chars"]      # 单主名簇：整簇都是这个人（模型可能改名，回落到整簇）
+        if not owned:
+            continue
+        mentions += len(owned)
+        if len(owned) > best:
+            best = len(owned)
+        cand = max((c["bio"] for c in owned if c["bio"]), key=len, default="")
+        if len(cand) > len(bio):
+            bio = cand
+        for c in owned:
+            extra_aliases.update(a for a in c["aliases"] if len(a) >= 2)
+    return mentions, bio, extra_aliases
+
+
+def merge_clusters(clusters, prov, run_alias_pass=True):
     """Map-Reduce 归并：分批让模型在批内归并（输出量受控），跨批由代码并查集去重。
-    返回 (groups, mapping, merged 全集, usage)——节点上限不在此处裁。"""
+    每批输出后做覆盖校验——没被任何输出接住的输入簇按原样补回，杜绝「整簇消失」。
+    返回 (groups, mapping, merged 全集, usage, alias_stats, merge_stats)。"""
     clusters = sorted(clusters, key=lambda cl: -len(cl["chars"]))
     summary = summarize_clusters(clusters)
+    cluster_keys = [cl["names"] for cl in clusters]
     BATCH = 60
     total_batches = (len(summary) + BATCH - 1) // BATCH
     total_usage = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
     # ---- Map：逐批归并 ----
     batch_outputs = []
+    restored = []   # 覆盖校验补回的簇主名（供漏斗/审计）
     for bi, bstart in enumerate(range(0, len(summary), BATCH)):
         batch = summary[bstart:bstart + BATCH]
         prompt = PROMPT_MERGE_BATCH.replace("{clusters}", json.dumps(batch, ensure_ascii=False))
@@ -562,8 +1415,18 @@ def merge_clusters(clusters, prov):
             data = None
         if data is None:
             die(f"归并批次 {bi+1}/{total_batches} 失败，已重试 4 次")
-        batch_outputs.append(data["characters"])
-        print(f"  [归并批次 {bi+1}/{total_batches}] 完成，本批输出 {len(data['characters'])} 人",
+        out_entries = data["characters"]
+        n_model = len(out_entries)
+        uncovered = uncovered_clusters(cluster_keys[bstart:bstart + BATCH], out_entries)
+        if uncovered:
+            for idx in uncovered:
+                out_entries.append(stub_from_cluster(clusters[bstart + idx]))
+                restored.append(_rep_primary(clusters[bstart + idx]))
+            print(f"  [归并批次 {bi+1}/{total_batches}] 覆盖校验：补回 {len(uncovered)} 个被丢的簇"
+                  f"（{'、'.join(restored[-len(uncovered):])}）", file=sys.stderr)
+        batch_outputs.append(out_entries)
+        print(f"  [归并批次 {bi+1}/{total_batches}] 完成，本批输出 {n_model} 人"
+              + (f"（覆盖校验后 {len(out_entries)} 人）" if uncovered else ""),
               file=sys.stderr)
 
     # ---- 跨批代码级并查集去重 ----
@@ -577,7 +1440,7 @@ def merge_clusters(clusters, prov):
                 "aliases": [str(a).strip() for a in (c.get("aliases") or []) if str(a).strip()][:10],
                 "en": str(c.get("en", "") or "").strip(),
                 "group_hint": str(c.get("group_hint", "") or "").strip(),
-                "importance": max(1, min(5, int(c.get("importance", 3) or 3))),
+                "importance": safe_int(c.get("importance", 3), 3, 1, 5),
             })
     parent = {}
 
@@ -625,22 +1488,6 @@ def merge_clusters(clusters, prov):
         merged.append(m)
 
     # ---- 回联原始簇：mentions、bio 与全量别名（代码拼合，不再依赖模型输出）----
-    def match_cluster(m):
-        keys = usable_keys(m)
-        best, bio, mentions = 0, "", 0
-        extra_aliases = set()
-        for cl in clusters:
-            if cl["names"] & keys:
-                mentions += len(cl["chars"])
-                if len(cl["chars"]) > best:
-                    best = len(cl["chars"])
-                cand = max((c["bio"] for c in cl["chars"] if c["bio"]), key=len, default="")
-                if len(cand) > len(bio):
-                    bio = cand
-                for c in cl["chars"]:
-                    extra_aliases.update(a for a in c["aliases"] if len(a) >= 2)
-        return mentions, bio, extra_aliases
-
     # 全书人名集合：别名绝不许等于"另一个角色的名字"（防抽取噪声把刘璋并进刘备后又当别名）
     book_names = {}
     for cl in clusters:
@@ -648,7 +1495,7 @@ def merge_clusters(clusters, prov):
             book_names.setdefault(norm_name(c["name"]), c["name"])
 
     for m in merged:
-        m["mentions"], m["bio"], extra = match_cluster(m)
+        m["mentions"], m["bio"], extra = match_merged_to_clusters(m, clusters)
         m["bio"] = (m["bio"] or "")[:200]
         # 别名并集：模型归并输出 + 原始抽取中出现过的写法（剔除通用头衔与他人姓名，防错误归边）
         merged_aliases = list(dict.fromkeys(m["aliases"] + sorted(extra)))
@@ -706,13 +1553,23 @@ def merge_clusters(clusters, prov):
             continue
         for k, v in (mdata.get("mapping") or {}).items():
             mapping[str(k)] = str(v).strip()
-    return groups, mapping, merged, total_usage
+
+    # 最后一道：把"同一人的不同称呼"合并掉（候选为空则零调用、零成本）
+    if run_alias_pass:
+        merged, alias_stats = disambiguate_aliases(merged, prov, total_usage)
+    else:
+        alias_stats = {"candidates": 0, "merged": 0, "pairs": []}
+    covered = len(clusters) - len(restored)
+    merge_stats = {"输入簇": len(clusters), "覆盖簇": covered,
+                   "覆盖率": f"{covered}/{len(clusters)}", "补回簇": restored}
+    return groups, mapping, merged, total_usage, alias_stats, merge_stats
 
 
 # ---------------- 图谱构建与渲染 ----------------
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from prompts import (PROMPT_EXTRACT_SYSTEM, PROMPT_EXTRACT, PROMPT_MERGE_SYSTEM,
-                     PROMPT_MERGE_BATCH, PROMPT_GROUPS, PROMPT_MAP_HINTS, PROMPT_TAXONOMY)
+                     PROMPT_MERGE_BATCH, PROMPT_GROUPS, PROMPT_MAP_HINTS, PROMPT_TAXONOMY,
+                     PROMPT_ALIAS_DEDUP, PROMPT_BACKFILL)
 
 GROUP_PALETTE = [
     "#f5c542", "#2ec4a6", "#4aa3df", "#f48498", "#b57edc",
@@ -784,9 +1641,11 @@ def derive_status_timeline(chunk_chars_list, merged, mapping, groups):
 
 
 def build_graph(finals, raw_edges, taxonomy=None, node_first=None, edge_first=None,
-                node_groups=None):
+                node_groups=None, known_names=None):
     """finals: 归并后人物表（调用方决定节点上限）; raw_edges: 所有分块的 relations;
-    taxonomy: 本书定制的关系分类体系（无则回落 DEFAULT_TAXONOMY）。"""
+    taxonomy: 本书定制的关系分类体系（无则回落 DEFAULT_TAXONOMY）。
+    known_names: 全书归并后所有人物的匹配键；给了它，「无法归边」就只统计
+    真的没抽到的人，而不是统计被节点上限裁掉的人（否则裁得越多、假警报越多）。"""
     taxonomy = normalize_taxonomy(taxonomy) or list(DEFAULT_TAXONOMY)
     kept = finals
     id_of = {}
@@ -804,23 +1663,37 @@ def build_graph(finals, raw_edges, taxonomy=None, node_first=None, edge_first=No
 
     edge_best = {}
     dangling = 0
+    cropped = 0
     rdefs = rel_defs(taxonomy, [])
     for e in raw_edges:
         sid = resolve(e["from"])
         tid = resolve(e["target"])
         if not sid or not tid or sid == tid:
             if e["target"] and resolve(e["target"]) is None:
-                dangling += 1
+                t = norm_name(e["target"])
+                if known_names is not None and t in known_names:
+                    cropped += 1        # 人被节点上限裁掉了，不算"抽不到"
+                else:
+                    dangling += 1
             continue
         key = (frozenset((sid, tid)), e["rel"])  # 无向去重：刘备→张飞 与 张飞→刘备 算同一条
         first = None
         if edge_first is not None and sid in nid_name and tid in nid_name:
             ek = "\u0001".join(sorted((nid_name[sid], nid_name[tid]))) + "\u0001" + e["rel"]
             first = edge_first.get(ek)
-        if key not in edge_best or len(e["note"]) > len(edge_best[key]["label"]):
+        quote = str(e.get("quote") or "").strip()[:140]
+        if key not in edge_best:
             edge_best[key] = {"s": sid, "t": tid, "rel": e["rel"],
                               "label": e["note"] or rdefs.get(e["rel"], {}).get("label", e["rel"]),
-                              "first": first}
+                              "first": first, "quote": quote}
+        else:
+            old = edge_best[key]
+            if len(e["note"]) > len(old["label"]):
+                old.update({"s": sid, "t": tid,
+                            "label": e["note"] or rdefs.get(e["rel"], {}).get("label", e["rel"]),
+                            "first": first if first is not None else old["first"]})
+            if not old.get("quote") and quote:   # 同一条关系多块出现时，保留最先捞到的那句
+                old["quote"] = quote
 
     # 只保留至少有一条边的人物（孤立主角除外：第一名强制保留）
     linked = {e["s"] for e in edge_best.values()} | {e["t"] for e in edge_best.values()}
@@ -856,22 +1729,33 @@ def build_graph(finals, raw_edges, taxonomy=None, node_first=None, edge_first=No
     for n in nodes:
         n["group"] = n["group"] if n["group"] in groups else gnames[0]
 
+    pairs = {frozenset((e["s"], e["t"])) for e in edges}
     report = {
-        "人物": len(nodes), "关系": len(edges), "分组": len(groups),
+        "人物": len(nodes), "关系": f"{len(pairs)} 对（{len(edges)} 条提及）", "分组": len(groups),
         "剔除无关系人物": len(kept) - len(nodes),
         "无法归边的关系提及": dangling,
+        "原文同现句": f"{sum(1 for e in edges if e.get('quote'))}/{len(edges)} 条关系"
+                     "（同现≠同一层关系，仅供核对原文）",
         "孤立分组": [g for g in gnames if not any(n["group"] == g for n in nodes)],
     }
+    if cropped:
+        report["指向被裁人物的关系"] = (f"{cropped} 条（人已归并到全书，只是没画进这张图；"
+                                     "调大 --max-nodes 即可显示）")
     return {"title": None, "nodes": nodes, "edges": edges, "groups": groups,
             "rel_defs": rel_defs(taxonomy, edges),
             "primary_rel": taxonomy[0]["rel"]}, report
 
 
-def render(graph, title, out_path, scenes=None, subtitle=""):
+def render(graph, title, out_path, scenes=None, subtitle="", built_at=None):
     template = Path(__file__).resolve().parent / "template.html"
     if not template.exists():
         die(f"模板文件缺失：{template}")
     html = template.read_text(encoding="utf-8")
+    # 生成戳：手里有两份图时分得清先后（以前只能看文件修改时间猜）
+    stamp = built_at or time.strftime("%Y-%m-%d %H:%M")
+    html = html.replace("__BUILT_AT__",
+                        f"book-graph v{VERSION} · 生成于 {stamp} · "
+                        f"{len(graph['nodes'])} 人 / {len({frozenset((e['s'], e['t'])) for e in graph['edges']})} 对关系")
     esc = title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     sub_esc = subtitle.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
     sub_clean = sub_esc.lstrip("·　 ").strip()
@@ -914,7 +1798,7 @@ def render(graph, title, out_path, scenes=None, subtitle=""):
     html = html.replace("__PRIMARY_REL__", primary_rel)
     if ("__TITLE__" in html or "__SUBTITLE__" in html or "__TAB_TITLE__" in html or "__SEARCH_TIPS__" in html or "/*__NODES__*/" in html
             or "/*__REL_STYLES__*/" in html or "__PRIMARY_REL__" in html
-            or "__SCENES_BTN__" in html
+            or "__SCENES_BTN__" in html or "__BUILT_AT__" in html
             or "/*__TIMELINE__*/" in html):
         die("模板替换不完整，占位符残留")
     Path(out_path).write_text(html, encoding="utf-8")
@@ -1189,28 +2073,17 @@ def export_top_scenes(graph, data, title, chunks, top_n, out_dir):
     ranked = sorted(pairs.values(), key=lambda x: -x[0])[:top_n]
 
     def find_quote(edge):
-        """在关系首发分块的原文里，找同时提到双方（含别称）的句子。
-        优先两人常用名同现的，其次较短者；剥掉头尾被切断的引号括号。"""
+        """优先在关系首发分块的原文里现捞（有 --book 时），否则用抽取期存下的同现句。
+        现捞不到就退回缓存，保证不带 --book 也能出摘句。"""
         ci = edge.get("first")
-        if chunks is None or ci is None or ci >= len(chunks):
-            return None
-        text = chunks[ci]["text"]
-        a, b = by_id[edge["s"]], by_id[edge["t"]]
-        na = [a["name"]] + [x for x in a.get("aliases", []) if len(x) >= 2]
-        nb = [b["name"]] + [x for x in b.get("aliases", []) if len(x) >= 2]
-        strip = "「」『』“”\"'‘’()（）【】《》、，, "
-        best = None
-        for s in re.split(r"(?<=[。！？!?…])", text):
-            s = s.strip().strip(strip).strip()
-            if len(s) < 8 or len(s) > 120:
-                continue
-            exact = int(a["name"] in s) + int(b["name"] in s)
-            if exact < 2 and not (any(n in s for n in na) and any(n in s for n in nb)):
-                continue
-            key = (-exact, len(s))
-            if best is None or key < best[0]:
-                best = (key, s)
-        return best[1] if best else None
+        if chunks is not None and ci is not None and ci < len(chunks):
+            a, b = by_id[edge["s"]], by_id[edge["t"]]
+            na = [a["name"]] + [x for x in a.get("aliases", []) if len(x) >= 2]
+            nb = [b["name"]] + [x for x in b.get("aliases", []) if len(x) >= 2]
+            q = find_pair_quote(chunks[ci]["text"], na, nb)
+            if q:
+                return q
+        return (edge.get("quote") or "").strip() or None
 
     items = []
     for _, e in ranked:
@@ -1311,8 +2184,7 @@ def cmd_export_top(args):
     if data.get("version") != 2:
         die("export-top 仅支持 v2 缓存")
     merged = data["merged"]
-    est_chars = sum(m["mentions"] for m in merged) * 450
-    graph, _report = build_from_data(data, args.max_nodes or auto_max_nodes(est_chars))
+    graph, _report = build_from_data(data, args.max_nodes)
     title = args.title or data.get("title") or "书籍"
 
     chunks = None
@@ -1338,9 +2210,7 @@ def cmd_export_top(args):
 def cmd_export_image(args):
     data = json.loads(Path(args.data).read_text(encoding="utf-8"))
     if data.get("version") == 2:
-        merged = data["merged"]
-        est_chars = sum(m["mentions"] for m in merged) * 450
-        graph, _report = build_from_data(data, args.max_nodes or auto_max_nodes(est_chars))
+        graph, _report = build_from_data(data, args.max_nodes)
     else:
         graph = {k: data[k] for k in ("nodes", "edges", "groups")}
     title = args.title or data.get("title") or "书籍"
@@ -1380,22 +2250,26 @@ def cmd_config(args):
 
 
 def prepare(args):
-    """读取书籍 → 分块 → （必要时）打印预估。返回 (text, chunks, prov, pname)。"""
+    """读取书籍 → 分块 → （必要时）打印预估。返回 (text, chapters, chunks, prov)。"""
     _pname, prov = get_provider(load_config())
     text = read_book(args.book)
     chapters = split_chapters(text)
+    warn_if_no_chapters(chapters)
     chunks = pack_chunks(chapters, max_chars=args.chunk_chars)
     return text, chapters, chunks, prov
 
 
 def cmd_estimate(args):
     text, chapters, chunks, prov = prepare(args)
-    est_in, est_out, cost = estimate_cost(text, len(chunks), prov)
+    (lo_in, lo_out, lo_cost), (hi_in, hi_out, hi_cost) = estimate_cost_range(
+        text, len(chunks), prov)
     print(f"书名：{args.title}")
     print(f"正文：{len(text):,} 字符 ≈ {len(text)//10000} 万字，识别章节 {len(chapters)} 个，打包为 {len(chunks)} 个处理块")
     print(f"provider：{load_config().get('provider','deepseek')} / {prov['model']}")
-    print(f"预估消耗：输入 {est_in/10000:.1f} 万 tokens + 输出 {est_out/10000:.1f} 万 tokens")
-    print(f"预估费用：约 ¥{cost:.2f}（单价以官网为准，可在 config 中校准）")
+    print(f"预估消耗：输入 {lo_in/10000:.1f}–{hi_in/10000:.1f} 万 tokens + "
+          f"输出 {lo_out/10000:.1f}–{hi_out/10000:.1f} 万 tokens")
+    print(f"预估费用：约 ¥{lo_cost:.2f} – ¥{hi_cost:.2f}（区间下限=人物稀疏的小说，"
+          f"上限=人物密集的古典小说；实测差约 6 倍，以实际为准）")
     print("提示：确认费用后 run 实际执行（终端中会要求输入 yes 确认，非交互环境加 --yes）；"
           "同一本书重复处理会命中本地缓存，不再消耗 token。")
 
@@ -1404,12 +2278,24 @@ def collect_edges(all_chars):
     edges = []
     for c in all_chars:
         for r in c["relations"]:
-            edges.append({"from": c["name"], "target": r["target"], "rel": r["rel"], "note": r["note"]})
+            edges.append({"from": c["name"], "target": r["target"], "rel": r["rel"],
+                          "note": r["note"], "quote": r.get("quote", "")})
     return edges
 
 
-def auto_max_nodes(nchars):
-    """按书的体量给默认节点上限：精简版看得清，完整版不漏人。"""
+MAX_NODES_HARD = 200   # 默认上限的硬顶：再多就真的看不清了
+
+
+def auto_max_nodes(nchars, n_merged=None):
+    """默认节点上限。
+
+    v1.9.1 起优先看**实际抽到多少人**：200 人以内全画出来，超过 200 才按戏份裁。
+    旧规则只按字数分档（<30 万字 80 人），对人物密集的书不成立——三国演义前 20 回只有
+    9.9 万字却抽到 231 人，旧规则会裁掉三分之二，等于白抽。
+    没传 n_merged 时（estimate 这类还没抽的早期调用）退回按字数的保守档位。
+    """
+    if n_merged is not None:
+        return min(max(int(n_merged), 1), MAX_NODES_HARD)
     if nchars < 300_000:
         return 80
     if nchars < 800_000:
@@ -1417,32 +2303,129 @@ def auto_max_nodes(nchars):
     return 150
 
 
-def build_from_data(data, max_nodes):
-    """纯代码层：按上限裁剪归并结果并建图。调上限/改样式重跑均为零 token。"""
+def fill_missing_people(merged, raw_edges, min_mentions=1):
+    """引用完整性：关系里出现、但总表里没有主人的名字，补一条人物记录。
+
+    归并阶段可能有三种丢人方式：整簇没被模型接住、被错误并进别人、只当过关系对象从没当过
+    主体。无论哪种，结果都是"边指向一个不存在的节点"。这里统一兜住——图可以少画人，
+    但不能让边找不到人（对应数据库的外键约束）。
+    返回 (新 merged, 补建人数, 补建名单)。
+    """
+    known = {norm_name(m["name"]) for m in merged}
+    known |= {norm_name(a) for m in merged for a in m.get("aliases") or []}
+    missing = {}
+    for e in raw_edges:
+        for side in (e.get("from", ""), e.get("target", "")):
+            if not side:
+                continue
+            k = norm_name(side)
+            if k and k not in known:
+                missing[side] = missing.get(side, 0) + 1
+    add = [{"name": n, "aliases": [], "en": "", "importance": _stub_importance(c),
+            "group_hint": "", "bio": "（只在他人关系中被提及，模型没有单独给出档案）",
+            "mentions": c}
+           for n, c in missing.items() if c >= min_mentions]
+    add.sort(key=lambda m: -m["mentions"])
+    if not add:
+        return merged, 0, []
+    # 补进来的人也要按同一把尺子排序，否则他们永远排在表尾、被节点上限直接裁掉
+    out = sorted(merged + add, key=lambda m: (-m["importance"], -m["mentions"], m["name"]))
+    return out, len(add), [m["name"] for m in add]
+
+
+def _stub_importance(mentions):
+    """被提到多少次，就大概有多重要——不能让刘璋（30 次提及）以 importance=1 排在表尾。"""
+    if mentions >= 20:
+        return 5
+    if mentions >= 10:
+        return 4
+    if mentions >= 5:
+        return 3
+    if mentions >= 2:
+        return 2
+    return 1
+
+
+def build_from_data(data, max_nodes=None):
+    """纯代码层：按上限裁剪归并结果并建图。调上限/改样式重跑均为零 token。
+
+    max_nodes 为 None 时按实际人数自动定（≤200 全画）。
+    """
     merged = data["merged"]
+    merged, n_filled, filled_names = fill_missing_people(merged, data["raw_edges"])
+    if max_nodes is None:
+        max_nodes = auto_max_nodes(0, len(merged))
     groups, mapping = data["groups"], data.get("mapping") or {}
 
     def pick_group(m):
+        # 映射不到就归「未归属」，不要塞进最大阵营——那会让最大阵营越滚越大（系统性偏差）
         hint = m["group_hint"] or "其他"
-        return mapping.get(hint, hint if hint in groups else groups[0])
+        if hint in mapping:
+            return mapping[hint]
+        return hint if hint in groups else "未归属"
 
     finals = [{
         "name": m["name"], "aliases": m["aliases"], "en": m["en"],
         "group": pick_group(m), "importance": m["importance"],
         "bio": clean_bio(m["bio"]), "mentions": m["mentions"],
     } for m in merged[:max_nodes]]
+    known = {norm_name(m["name"]) for m in merged}
+    known |= {norm_name(a) for m in merged for a in m.get("aliases") or []}
     graph, report = build_graph(finals, data["raw_edges"], data.get("rel_taxonomy"),
                                 data.get("node_first"), data.get("edge_first"),
-                                data.get("node_groups"))
+                                data.get("node_groups"), known_names=known)
     graph["timeline_ranges"] = data.get("chunk_ranges")   # 无则 None，模板自动隐藏时间轴
 
     dropped = merged[max_nodes:]
+    if n_filled:
+        report["补建人物（只在关系里出现）"] = (
+            f"{n_filled} 人（{'、'.join(filled_names[:6])}…）；已建节点，别让边悬空")
     if dropped:
         top = "、".join(m["name"] for m in sorted(dropped, key=lambda m: -m["mentions"])[:5])
         report["被节点上限裁掉"] = (f"{len(dropped)} 人（提及最多：{top}…）；"
                                   f"调大 --max-nodes 重新生成，零 token")
     if data.get("skipped"):
         report["跳过的分块（该部分人物未抽取）"] = data["skipped"]
+    ap = data.get("alias_pass") or {}
+    if ap.get("candidates"):
+        report["别名合并"] = (f"候选 {ap['candidates']} 对 → 合并 {ap.get('merged', 0)} 对"
+                            "（同一人的不同称呼；拿不准的一律不合并）")
+    am = data.get("alias_merge_log") or {}
+    blocked = am.get("blocked") or []
+    if blocked:
+        pairs = "、".join(f"{b.get('a', '?')}↔{b.get('b', '?')}" for b in blocked[:6])
+        report["别名守卫拦截"] = (f"{len(blocked)} 次（{pairs}…）；同姓且各有独立戏份，"
+                                  "拒绝自动合并、保留为两人（可查缓存 alias_merge_log 审计/回滚）")
+    bf = data.get("backfill") or {}
+    if bf.get("candidates"):
+        names = "、".join((bf.get("names") or [])[:5])
+        report["覆盖补抽"] = (f"候选 {bf['candidates']} 个 → 补入 {bf.get('found', 0)} 人"
+                            + (f"（{names}…）" if names else ""))
+    fu = data.get("funnel") or {}
+    if fu:
+        cov = fu.get("归并覆盖率")
+        cov_txt = f"（覆盖率 {cov}）" if cov else ""
+        funnel = (f"抽取 {fu.get('抽取人次', '?')} 人次 → 去重 {fu.get('去重人名', '?')} 人"
+                  f" → 聚类 {fu.get('聚类簇', '?')} 簇 → 归并 {fu.get('归并人数', '?')} 人{cov_txt}"
+                  f" → 补建 {n_filled} → 绘制 {len(graph['nodes'])}")
+        if fu.get("补回簇"):
+            funnel += (f"\n      覆盖校验补回 {len(fu['补回簇'])} 簇"
+                       f"（{'、'.join(fu['补回簇'][:6])}…）")
+        report["漏斗"] = funnel
+    us = data.get("usage") or {}
+    if us.get("partial"):
+        report["花费"] = "本次未重新抽取（全部分块命中缓存），费用只含归并"
+    elif us.get("actual_cost"):
+        actual, hi = us["actual_cost"], us["est_cost"]
+        lo = us.get("est_lo_cost")
+        if lo:
+            where = "区间内" if lo <= actual <= hi else ("低于下限" if actual < lo else "高于上限")
+            report["花费"] = (f"预估 ¥{lo:.2f}–{hi:.2f} → 实际 ¥{actual:.2f}"
+                             f"（{where}），耗时 {us.get('seconds', 0)} 秒")
+        else:
+            d = (actual - hi) / max(hi, 1e-9)
+            report["花费"] = (f"预估 ¥{hi:.2f} → 实际 ¥{actual:.2f}"
+                             f"（{d:+.0%}），耗时 {us.get('seconds', 0)} 秒")
     return graph, report
 
 
@@ -1501,19 +2484,20 @@ def cmd_migrate_timeline(args):
 def cmd_run(args):
     cfg = load_config()
     text, chapters, chunks, prov = prepare(args)
-    est_in, est_out, cost = estimate_cost(text, len(chunks), prov)
+    (_lo_in, _lo_out, lo_cost), (est_in, est_out, cost) = estimate_cost_range(
+        text, len(chunks), prov)
     digest = hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
     cache_path = CACHE_DIR / f"{digest}.json"
 
-    max_nodes = args.max_nodes or auto_max_nodes(len(text))
-    tier = {80: "精简版", 120: "标准版", 150: "完整版"}.get(max_nodes, "自定义")
+    max_nodes = args.max_nodes          # None = 自动（抽完再定，见 build_from_data）
 
     print(f"《{args.title}》 {len(text)//10000} 万字 → {len(chunks)} 块")
-    print(f"预估：输入 {est_in/10000:.1f} 万 tok + 输出 {est_out/10000:.1f} 万 tok ≈ ¥{cost:.2f}"
-          f"（{prov['model']}，单价以官网为准）")
-    print(f"节点上限：{max_nodes} 人（{tier}；--max-nodes 可调整，命中缓存后调整零 token）")
+    print(f"预估：约 ¥{lo_cost:.2f} – ¥{cost:.2f}（输入 {est_in/10000:.1f} 万 / 输出 "
+          f"{est_out/10000:.1f} 万 tok 为上限口径；{prov['model']}，单价以官网为准）")
+    print(f"节点上限：{max_nodes or '自动'}（自动=抽到多少画多少，{MAX_NODES_HARD} 人封顶；"
+          f"--max-nodes 可指定，命中缓存后调整零 token）")
 
-    rel_stats = {"dropped_rel": 0, "truncated_rel": 0}  # 仅统计本次实际抽取的分块（命中分块缓存的不重复计数）
+    rel_stats = {"dropped_rel": 0, "truncated_rel": 0, "quoted": 0}  # 仅统计本次实际抽取的分块（命中分块缓存的不重复计数）
     if cache_path.exists() and not args.no_cache:
         print(f"命中本地缓存 {cache_path}，跳过抽取与归并（0 token 消耗）")
         data = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -1521,28 +2505,32 @@ def cmd_run(args):
             if "node_groups" not in data and backfill_timeline(data, digest, chunks):
                 cache_path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
                 print("  旧缓存已补算时间轴/阵营轨迹字段（零 token）")
+            if not data.get("quote_version"):
+                print("  提示：本缓存早于 v1.9，关系只标回目、没有原文同现句；"
+                      "要补齐需 --no-cache 重抽（会重新计费）。", file=sys.stderr)
             graph, report = build_from_data(data, max_nodes)
         else:  # 旧版缓存：直接渲染
             graph = data
             report = graph.pop("_report", {})
     else:
         # 花费确认（BYOK：只有这条路径会真正调用 API；命中缓存不花钱，无需确认）
-        if not args.yes:
-            if not sys.stdin.isatty():
-                die("即将调用 API 产生费用，但当前是非交互环境（stdin 非 TTY），无法等待确认。\n"
-                    "如已确认费用，请显式追加 --yes 重试；或在终端直接运行并输入 yes。")
-            try:
-                ans = input(f"确认按以上估算调用 API（约 ¥{cost:.2f}）？输入 yes 继续：")
-            except EOFError:
-                ans = ""
-            if ans.strip().lower() not in ("yes", "y"):
-                print("已取消，未调用 API。")
-                sys.exit(0)
+        approved, why = confirm_spend(cost, assume_yes=args.yes, stdin_isatty=sys.stdin.isatty(),
+                                      cost_text=f"¥{lo_cost:.2f} – ¥{cost:.2f}")
+        if not approved:
+            msg = {
+                "noninteractive": ("即将调用 API 产生费用，但当前是非交互环境（stdin 非 TTY），无法等待确认。\n"
+                                   "如已确认费用，请显式追加 --yes 重试。"),
+                "timeout": f"等待确认超过 {CONFIRM_TIMEOUT} 秒，未调用 API。",
+                "eof": "没有读到确认输入，未调用 API。",
+                "declined": "已取消，未调用 API。",
+            }.get(why, "已取消，未调用 API。")
+            die(msg, EXIT_CANCELLED)
         t0 = time.time()
         all_chars = []
         chunk_chars_list = []   # 按分块顺序保留抽取结果，供时间轴离线推导
         total_usage = {"prompt_tokens": 0, "completion_tokens": 0}
         skipped = []
+        chunks_extracted = 0    # 本次真正调用 API 抽了几块（决定"花费"这一行是否有意义）
 
         # 关系分类体系（本书定制）：先提一份并落盘，其哈希进分块缓存目录名，
         # 保证"同一套分类"的分块缓存才被复用，换分类体系自动重抽，不会新旧混用。
@@ -1576,6 +2564,7 @@ def cmd_run(args):
                 chars, usage, stats = extract_chunk(ch, prov, taxonomy)
                 rel_stats["dropped_rel"] += stats["dropped_rel"]
                 rel_stats["truncated_rel"] += stats["truncated_rel"]
+                rel_stats["quoted"] += stats.get("quoted", 0)
             except ChunkFailed:
                 if args.strict:
                     die(f"严格模式：片段 {ch['range']} 抽取失败，已中止。可去掉 --strict 允许跳过。")
@@ -1586,26 +2575,76 @@ def cmd_run(args):
             cache_file.write_text(json.dumps(chars, ensure_ascii=False), encoding="utf-8")
             all_chars.extend(chars)
             chunk_chars_list.append(chars)
+            chunks_extracted += 1
             total_usage["prompt_tokens"] += usage.get("prompt_tokens", 0)
             total_usage["completion_tokens"] += usage.get("completion_tokens", 0)
         print(f"  分块抽取完成，共 {len(all_chars)} 人次；开始归并…")
-        clusters = cluster_characters(all_chars)
-        groups, mapping, merged, merge_usage = merge_clusters(clusters, prov)
+
+        # 覆盖补抽：正文里高频出现、但这一轮没抽到的名字（模型偶尔会漏人，且每次跑漏得不一样）
+        backfill_stats = {"candidates": 0, "found": 0, "names": []}
+        if not args.no_backfill:
+            known_names = []
+            for c in all_chars:
+                known_names.append(c["name"])
+                known_names.extend(c.get("aliases") or [])
+            bf_chars, backfill_stats = backfill_missing(
+                chunks, known_names, taxonomy, prov, usage_sink=total_usage)
+            if bf_chars:
+                touched = attach_backfill(chunks, chunk_chars_list, bf_chars)
+                all_chars.extend(bf_chars)
+                for idx, chars_of_chunk in touched.items():   # 回写分块缓存，重跑不再重复补
+                    cache_file = chunk_dir / f"{idx + 1:02d}.json"
+                    cache_file.write_text(json.dumps(chars_of_chunk, ensure_ascii=False),
+                                          encoding="utf-8")
+                print(f"  覆盖补抽：候选 {backfill_stats['candidates']} → 补入 "
+                      f"{backfill_stats['found']} 人（{('、'.join(backfill_stats['names'][:8]))}）")
+            else:
+                print(f"  覆盖补抽：候选 {backfill_stats['candidates']} 个，无新增（模型确认都不是漏掉的人物）")
+
+        blocked_bridges = []
+        clusters = cluster_characters(all_chars, blocked=blocked_bridges)
+        groups, mapping, merged, merge_usage, alias_stats, merge_stats = merge_clusters(
+            clusters, prov, run_alias_pass=not args.no_alias_merge)
         total_usage["prompt_tokens"] += merge_usage.get("prompt_tokens", 0)
         total_usage["completion_tokens"] += merge_usage.get("completion_tokens", 0)
         raw_edges = collect_edges(all_chars)
+        alias_merge_log = {"blocked": blocked_bridges,
+                           "merged": alias_stats.get("pairs", [])}
         data = {"version": 2, "title": args.title, "groups": groups, "mapping": mapping,
                 "merged": merged, "raw_edges": raw_edges, "skipped": skipped,
-                "rel_taxonomy": taxonomy}
+                "rel_taxonomy": taxonomy, "quote_version": 1, "alias_pass": alias_stats,
+                "alias_merge_log": alias_merge_log, "backfill": backfill_stats}
         # 时间轴字段随本次抽取免费获得（离线推导，零 token）
         data["chunk_ranges"] = [c["range"] for c in chunks]
         data["node_first"], data["edge_first"] = derive_timeline(chunk_chars_list, merged)
         data["node_groups"] = derive_status_timeline(chunk_chars_list, merged, mapping, groups)
         real = (total_usage["prompt_tokens"] / 1e6 * prov["price_in"]
                 + total_usage["completion_tokens"] / 1e6 * prov["price_out"])
+        data["funnel"] = {"抽取人次": len(all_chars),
+                          "去重人名": len({c["name"] for c in all_chars}),
+                          "聚类簇": len(clusters),
+                          "归并人数": len(merged),
+                          "归并覆盖率": merge_stats["覆盖率"]}
+        if merge_stats["补回簇"]:
+            data["funnel"]["补回簇"] = merge_stats["补回簇"]
+        if chunks_extracted:
+            data["usage"] = {"est_in": est_in, "est_out": est_out, "est_cost": cost,
+                             "est_lo_cost": lo_cost,
+                             "actual_in": total_usage["prompt_tokens"],
+                             "actual_out": total_usage["completion_tokens"],
+                             "actual_cost": real, "seconds": round(time.time() - t0)}
+        else:
+            # 全部分块命中缓存：这次只花了归并的钱，拿它跟整本预估比毫无意义
+            data["usage"] = {"partial": True}
         print(f"  实际消耗：输入 {total_usage['prompt_tokens']/10000:.1f} 万 tok + "
               f"输出 {total_usage['completion_tokens']/10000:.1f} 万 tok ≈ ¥{real:.2f}，"
               f"用时 {time.time()-t0:.0f}s")
+        in_range = lo_cost <= real <= cost
+        print(f"  对比预估：¥{lo_cost:.2f} – ¥{cost:.2f} → 实际 ¥{real:.2f}"
+              f"（{'区间内' if in_range else '超出区间'}）")
+        if not in_range:
+            print("  [提示] 实际超出预估区间：输出 token 受人物密度和模型发挥影响很大，"
+                  "下次可以直接按这本书的实际值记一笔。", file=sys.stderr)
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
         print(f"  归并结果已缓存：{cache_path}（此后调节点上限/改样式重跑零 token）")
@@ -1629,15 +2668,17 @@ def cmd_run(args):
     warn = report.get("剔除无关系人物", 0)
     if warn:
         print(f"  提示：{warn} 个人物因没有任何可归边的关系被剔除；如主角缺失，可加大 --max-nodes 重跑。")
+    if data.get("skipped"):
+        print(f"  ⚠ 有 {len(data['skipped'])} 个分块抽取失败被跳过：{data['skipped']}"
+              f"\n     这部分人物和关系完全缺失，图看着正常但内容是缺的。"
+              f"可去掉 --strict 之外的重试，或换 provider 重跑。", file=sys.stderr)
     print(f"  提示：改样式可直接编辑生成的 HTML；改数据可用 render 子命令复用缓存，零 token。")
 
 
 def cmd_render(args):
     data = json.loads(Path(args.data).read_text(encoding="utf-8"))
     if data.get("version") == 2:
-        merged = data["merged"]
-        est_chars = sum(m["mentions"] for m in merged) * 450  # 粗略估书体量用于分档
-        graph, report = build_from_data(data, args.max_nodes or auto_max_nodes(est_chars))
+        graph, report = build_from_data(data, args.max_nodes)
         print("===== 自检报告 =====")
         for k, v in report.items():
             print(f"  {k}：{v}")
@@ -1674,18 +2715,23 @@ def main():
     book_args(r)
     r.add_argument("--out", help="输出 HTML 路径")
     r.add_argument("--max-nodes", type=int, default=None,
-                   help="图谱人物上限（默认按书体量分档：<30万字 80 / <80万字 120 / 更多 150；"
+                   help=f"图谱人物上限（默认自动：抽到多少画多少，{MAX_NODES_HARD} 人封顶；"
                         "命中缓存后调整本参数重新生成为零 token）")
     r.add_argument("--no-cache", action="store_true", help="忽略本地缓存强制重抽")
     r.add_argument("--strict", action="store_true", help="任一分块失败即中止（默认跳过该片段继续）")
     r.add_argument("--yes", action="store_true",
                    help="跳过花费确认直接执行（非交互环境如 agent 宿主必需；命中缓存时不涉及费用）")
+    r.add_argument("--no-alias-merge", action="store_true",
+                   help="跳过「同一人不同称呼」的消歧合并（默认开着；怀疑误合并时用它排查，"
+                        "没有候选时不产生任何 API 调用）")
+    r.add_argument("--no-backfill", action="store_true",
+                   help="跳过覆盖补抽（默认开着：正文高频但没抽到的人会补一次，约多花 ¥0.02–0.05）")
     d = sub.add_parser("render", help="用缓存的中间数据重新生成网页（零 token）")
     d.add_argument("--data", required=True, help="缓存 JSON 路径")
     d.add_argument("--title", help="书名")
     d.add_argument("--out", help="输出 HTML 路径")
     d.add_argument("--max-nodes", type=int, default=None,
-                   help="节点上限（仅 v2 缓存支持；不传则按书体量分档）")
+                   help="节点上限（仅 v2 缓存支持；不传则自动：抽到多少画多少，200 人封顶）")
     d.add_argument("--scenes", help="名场面榜画廊的相对路径（如 scenes/index.html）；提供后页面右上角出现「名场面榜」入口按钮")
     d.add_argument("--subtitle", default="", help="副标题/版本标识（如「· 水浒英雄全图」），显示在标题书名号之后")
 
@@ -1694,7 +2740,7 @@ def main():
     x.add_argument("--title", help="书名")
     x.add_argument("--out-dir", help="输出目录（默认：书名_小红书长图/）")
     x.add_argument("--max-nodes", type=int, default=None,
-                   help="导出人物上限（仅 v2 缓存支持；不传则按书体量分档）")
+                   help="导出人物上限（仅 v2 缓存支持；不传则自动）")
 
     m = sub.add_parser("migrate-timeline", help="为旧版 v2 缓存补算时间轴字段（离线，零 token）")
     m.add_argument("--data", required=True, help="缓存 JSON 路径")
@@ -1709,7 +2755,7 @@ def main():
     t.add_argument("--out-dir", help="输出目录（默认：书名_名场面榜/）")
     t.add_argument("--top", type=int, default=10, help="上榜关系数（默认 10）")
     t.add_argument("--max-nodes", type=int, default=None,
-                   help="人物上限（仅 v2 缓存支持；不传则按书体量分档）")
+                   help="人物上限（仅 v2 缓存支持；不传则自动）")
     t.add_argument("--chunk-chars", type=int, default=40000,
                    help="原 run 时的每块字数（需与书稿重切分块数一致）")
 
